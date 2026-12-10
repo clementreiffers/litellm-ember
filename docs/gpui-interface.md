@@ -64,6 +64,32 @@ menu contextuel. Toute l'interface du panneau est en GPUI / gpui-kit
 (`gpui-kit = "0.12"`, une seule dépendance qui ré-exporte GPUI,
 gpui-base et gpui-component).
 
+### Ordre d'initialisation (crash « platform ivar is missing »)
+
+Le tray doit être créé **après** le démarrage de GPUI, dans le closure de
+`application().run()` — jamais avant. Sur macOS, `Tray::new()` touche à
+`NSStatusBar` (`tray-icon` 0.21, `src/platform_impl/macos/mod.rs:55`,
+`NSStatusBar::systemStatusBar().statusItemWithLength(...)`), ce qui force
+la création du singleton `NSApplication` ordinaire. GPUI exige ensuite sa
+propre sous-classe `GPUIApplication` : dans `MacPlatform::run`
+(gpui-pre-macos 0.3.15, `src/platform.rs`), `[GPUIApplication
+sharedApplication]` retourne alors l'instance ordinaire déjà créée, et
+`mac_platform_ivar()` panique à la ligne 1331 (`.expect("platform ivar is
+missing")`) car cette instance n'a pas l'ivar `platform` que GPUI y écrit.
+Créé dans le closure — appelé depuis `did_finish_launching`, après la
+création de `GPUIApplication` et l'écriture de l'ivar — le tray ne pose
+plus ce problème. `tray-icon` ne touche pas au delegate de
+`NSApplication` (seul le delegate du `NSMenu` est réglé, sur le
+`NSStatusItem`), donc pas de second conflit de ce côté. Si la création du
+tray échoue, l'app démarre quand même sans icône (`PanelManager.tray` est
+`Option`, le cycle tourne sans elle) plutôt que de planter.
+
+Ce panic n'est pas reproductible ni testable sous Linux (pas de
+`NSApplication`) : l'ordre est garanti par la place de `Tray::new()` dans
+`main()` et documenté ici et dans `tray.rs`. Un test GPUI du repli sans
+tray (`#[gpui_kit::test]`) a été tenté puis retiré : l'expansion de la
+macro fait déborder la pile de rustc dans ce binaire.
+
 ## Ce qui n'est pas encore porté
 
 - **Agents locaux** (Codex / Claude Code / OpenCode) : l'onglet n'apparaît pas

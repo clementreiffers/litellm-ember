@@ -38,6 +38,11 @@ pub struct Tray {
 #[cfg(target_os = "macos")]
 impl Tray {
     /// Crée l'icône système. À appeler sur le thread principal (exigence macOS).
+    ///
+    /// À appeler uniquement APRÈS le démarrage de GPUI (dans le closure de
+    /// `application().run()`, voir `main.rs`) : avant, l'accès à
+    /// `NSStatusBar` crée le singleton `NSApplication` ordinaire et GPUI
+    /// panique ensuite (« platform ivar is missing »).
     pub fn new() -> Result<Self, String> {
         use tray_icon::{
             menu::{Menu, MenuItem},

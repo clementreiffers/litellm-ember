@@ -28,7 +28,10 @@ const PANEL_HEIGHT: f32 = 700.0;
 
 struct PanelManager {
     shared: Arc<SharedState>,
-    tray: Arc<Tray>,
+    /// Icône système, si sa création a réussi. `None` quand le tray est
+    /// indisponible (création ratée) : le cycle menubar tourne quand même,
+    /// sans icône ni bascule par clic — voir `main()`.
+    tray: Option<Arc<Tray>>,
     /// Fenêtre du panneau si elle est ouverte.
     window: Mutex<Option<AnyWindowHandle>>,
     view: Mutex<Option<Entity<EmberView>>>,
@@ -132,36 +135,38 @@ impl PanelManager {
     /// Un cycle de la boucle menubar : tray, perte de focus, polling.
     fn tick(&self, cx: &mut App) {
         // --- Tray ---
-        for action in self.tray.poll() {
-            match action {
-                TrayAction::Quit => cx.quit(),
-                TrayAction::Refresh => {
-                    if let Some(view) = self.view.lock().expect("vue empoisonnée").clone() {
-                        view.update(cx, |view, cx| view.refresh_now(cx));
+        if let Some(tray) = &self.tray {
+            for action in tray.poll() {
+                match action {
+                    TrayAction::Quit => cx.quit(),
+                    TrayAction::Refresh => {
+                        if let Some(view) = self.view.lock().expect("vue empoisonnée").clone() {
+                            view.update(cx, |view, cx| view.refresh_now(cx));
+                        }
                     }
-                }
-                TrayAction::Toggle(rect) => {
-                    if self.is_open() {
-                        self.close_panel(cx);
-                    } else {
-                        // Anti-réouverture 300 ms après un masquage par perte de focus.
-                        let ignore = self
-                            .panel
-                            .lock()
-                            .expect("panel empoisonné")
-                            .blur_hidden
-                            .is_some_and(|(_, at)| at.elapsed() < panel::REOPEN_DELAY);
-                        if !ignore {
-                            let bounds = self.bounds_under_tray(cx, rect);
-                            let anchor = panel::Anchor {
-                                screen: 0,
-                                x: rect.map(|r| r.x + r.width / 2.0).unwrap_or(0.0),
-                            };
-                            self.panel
+                    TrayAction::Toggle(rect) => {
+                        if self.is_open() {
+                            self.close_panel(cx);
+                        } else {
+                            // Anti-réouverture 300 ms après un masquage par perte de focus.
+                            let ignore = self
+                                .panel
                                 .lock()
                                 .expect("panel empoisonné")
-                                .begin_show(anchor, Instant::now());
-                            self.open_panel(cx, bounds);
+                                .blur_hidden
+                                .is_some_and(|(_, at)| at.elapsed() < panel::REOPEN_DELAY);
+                            if !ignore {
+                                let bounds = self.bounds_under_tray(cx, rect);
+                                let anchor = panel::Anchor {
+                                    screen: 0,
+                                    x: rect.map(|r| r.x + r.width / 2.0).unwrap_or(0.0),
+                                };
+                                self.panel
+                                    .lock()
+                                    .expect("panel empoisonné")
+                                    .begin_show(anchor, Instant::now());
+                                self.open_panel(cx, bounds);
+                            }
                         }
                     }
                 }
@@ -191,7 +196,9 @@ impl PanelManager {
 
         // --- Titre du tray ---
         let stats = self.shared.stats_snapshot();
-        self.tray.set_title(&title_for(&stats));
+        if let Some(tray) = &self.tray {
+            tray.set_title(&title_for(&stats));
+        }
 
         // --- Poll LiteLLM quand l'intervalle est écoulé. ---
         let due = {
@@ -244,7 +251,6 @@ fn main() {
         data_dir.map(|dir| dir.join("settings.json")),
     ));
     let shared = SharedState::new(store);
-    let tray = Arc::new(Tray::new().expect("création du tray impossible"));
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
@@ -252,9 +258,38 @@ fn main() {
         #[cfg(target_os = "macos")]
         cx.set_activation_policy(ActivationPolicy::Accessory);
 
+        // Le tray est créé ICI, après le démarrage de GPUI — jamais avant
+        // `run()`. Sur macOS, `Tray::new()` touche à `NSStatusBar`, ce qui
+        // force la création du singleton `NSApplication` ordinaire ; GPUI
+        // panique ensuite (« platform ivar is missing ») car
+        // `[GPUIApplication sharedApplication]` retourne alors l'instance
+        // ordinaire, sans l'ivar `platform` que GPUI y écrit au démarrage
+        // (gpui-pre-macos `platform.rs`, `MacPlatform::run` puis
+        // `mac_platform_ivar`). Créé ici, le tray arrive après
+        // `GPUIApplication` et son delegate, donc après l'écriture de
+        // l'ivar. Si la création échoue, l'app démarre quand même sans
+        // icône plutôt que de planter.
+        //
+        // Non testable sous Linux (pas de `NSApplication` : le panic ne
+        // peut pas s'y reproduire) ; l'ordre est garanti par la place de
+        // cet appel dans `main()` et par le commentaire dans `tray.rs`.
+        // Un test GPUI (`#[gpui_kit::test]`) du repli sans tray a été
+        // tenté : l'expansion de la macro fait déborder la pile de rustc
+        // dans ce binaire (limite de récursion 512 puis SIGSEGV dans
+        // gpui-pre-macros), il a donc été retiré.
+        let tray = match Tray::new() {
+            Ok(tray) => Some(Arc::new(tray)),
+            Err(e) => {
+                eprintln!(
+                    "Ember : création du tray impossible ({e}) — l'app démarre sans icône de menubar"
+                );
+                None
+            }
+        };
+
         let manager = Arc::new(PanelManager {
             shared: shared.clone(),
-            tray: tray.clone(),
+            tray,
             window: Mutex::new(None),
             view: Mutex::new(None),
             panel: Mutex::new(PanelState::default()),
