@@ -1,3 +1,3 @@
 [workspace]
-members = ["shared", "src-tauri", "ui"]
+members = ["shared", "src-tauri", "ui", "gpui-app"]
 resolver = "2"

@@ -1,0 +1,298 @@
+//! Ember en GPUI / gpui-kit : point d'entrée et boucle menubar.
+//!
+//! Le GPUI épinglé par gpui-kit 0.12 n'expose pas `hide` / `show` /
+//! `set_bounds` sur `Window` : la bascule du panneau se fait donc en
+//! fermant puis en rouvrant la fenêtre (l'état survit dans `SharedState`).
+//! Sur macOS, le mode de fermeture par défaut est `Explicit` : l'app reste
+//! en vie sans fenêtre, pilotée par le tray. Sur Linux, on force aussi
+//! `QuitMode::Explicit`.
+//!
+//! Sur Linux, le tray système est désactivé et le panneau s'ouvre comme
+//! une fenêtre normale — voir `docs/gpui-interface.md`.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui_kit::*;
+use shared::Stats;
+
+use ember_gpui::app::EmberView;
+use ember_gpui::panel::{self, PanelState};
+use ember_gpui::settings::SettingsStore;
+use ember_gpui::state::SharedState;
+use ember_gpui::tray::{Tray, TrayAction, TrayRect};
+use ember_gpui::tray_title::title_for;
+
+const PANEL_WIDTH: f32 = 460.0;
+const PANEL_HEIGHT: f32 = 700.0;
+
+struct PanelManager {
+    shared: Arc<SharedState>,
+    tray: Arc<Tray>,
+    /// Fenêtre du panneau si elle est ouverte.
+    window: Mutex<Option<AnyWindowHandle>>,
+    view: Mutex<Option<Entity<EmberView>>>,
+    panel: Mutex<PanelState>,
+    shown_at: Mutex<Option<Instant>>,
+}
+
+fn panel_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    }
+}
+
+impl PanelManager {
+    fn open_panel(&self, cx: &mut App, bounds: Bounds<Pixels>) {
+        if self.window.lock().expect("fenêtre empoisonnée").is_some() {
+            return;
+        }
+        let shared = self.shared.clone();
+        let view_cell: Arc<Mutex<Option<Entity<EmberView>>>> = Arc::new(Mutex::new(None));
+        let view_cell_clone = view_cell.clone();
+        match gpui_kit::open_window(panel_options(bounds), cx, move |window, cx| {
+            let view = cx.new(|cx| EmberView::new(window, cx, shared));
+            *view_cell_clone.lock().expect("vue empoisonnée") = Some(view.clone());
+            view
+        }) {
+            Ok((handle, _)) => {
+                *self.window.lock().expect("fenêtre empoisonnée") = Some(handle);
+                *self.view.lock().expect("vue empoisonnée") =
+                    view_cell.lock().expect("vue empoisonnée").clone();
+                *self.shown_at.lock().expect("shown_at empoisonné") = Some(Instant::now());
+            }
+            Err(e) => {
+                eprintln!("Ember : ouverture du panneau impossible : {e}");
+            }
+        }
+    }
+
+    fn close_panel(&self, cx: &mut App) {
+        let Some(handle) = self.window.lock().expect("fenêtre empoisonnée").take() else {
+            return;
+        };
+        *self.view.lock().expect("vue empoisonnée") = None;
+        self.panel.lock().expect("panel empoisonné").invalidate();
+        *self.shown_at.lock().expect("shown_at empoisonné") = None;
+        let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+    }
+
+    fn is_open(&self) -> bool {
+        self.window.lock().expect("fenêtre empoisonnée").is_some()
+    }
+
+    /// Place le panneau sous l'icône du tray, sur le bon écran.
+    ///
+    /// Les bornes d'écran GPUI et le rectangle du tray sont tous deux en
+    /// pixels ; le rectangle du tray est en pixels physiques, on le convertit
+    /// avec le dernier facteur d'échelle observé (1.0 par défaut).
+    fn bounds_under_tray(&self, cx: &mut App, rect: Option<TrayRect>) -> Bounds<Pixels> {
+        let displays = cx.displays();
+        let scale = *self.shared.last_scale.lock().expect("échelle empoisonnée");
+        let center_x = rect.map(|r| (r.x + r.width / 2.0) / scale as f64);
+        let display = center_x
+            .and_then(|x| {
+                displays.iter().find(|d| {
+                    let b = d.bounds();
+                    let left = b.origin.x.as_f32() as f64;
+                    let right = left + b.size.width.as_f32() as f64;
+                    x >= left && x < right
+                })
+            })
+            .or_else(|| displays.first());
+        let Some(display) = display else {
+            return Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(PANEL_WIDTH), px(PANEL_HEIGHT)),
+            };
+        };
+        let visible = display.visible_bounds();
+        let area = panel::Rect {
+            x: visible.origin.x.as_f32() as f64,
+            y: visible.origin.y.as_f32() as f64,
+            width: visible.size.width.as_f32() as f64,
+            height: visible.size.height.as_f32() as f64,
+        };
+        let center = center_x.unwrap_or_else(|| area.x + area.width / 2.0);
+        let target = panel::placement_top(area, center);
+        Bounds {
+            origin: point(px(target.x as f32), px(target.y as f32)),
+            size: size(px(target.width as f32), px(target.height as f32)),
+        }
+    }
+
+    /// Un cycle de la boucle menubar : tray, perte de focus, polling.
+    fn tick(&self, cx: &mut App) {
+        // --- Tray ---
+        for action in self.tray.poll() {
+            match action {
+                TrayAction::Quit => cx.quit(),
+                TrayAction::Refresh => {
+                    if let Some(view) = self.view.lock().expect("vue empoisonnée").clone() {
+                        view.update(cx, |view, cx| view.refresh_now(cx));
+                    }
+                }
+                TrayAction::Toggle(rect) => {
+                    if self.is_open() {
+                        self.close_panel(cx);
+                    } else {
+                        // Anti-réouverture 300 ms après un masquage par perte de focus.
+                        let ignore = self
+                            .panel
+                            .lock()
+                            .expect("panel empoisonné")
+                            .blur_hidden
+                            .is_some_and(|(_, at)| at.elapsed() < panel::REOPEN_DELAY);
+                        if !ignore {
+                            let bounds = self.bounds_under_tray(cx, rect);
+                            let anchor = panel::Anchor {
+                                screen: 0,
+                                x: rect.map(|r| r.x + r.width / 2.0).unwrap_or(0.0),
+                            };
+                            self.panel
+                                .lock()
+                                .expect("panel empoisonné")
+                                .begin_show(anchor, Instant::now());
+                            self.open_panel(cx, bounds);
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Perte de focus : masque le panneau après le délai de grâce. ---
+        if self.is_open() {
+            let active = cx.active_window();
+            let ours = self.window.lock().expect("fenêtre empoisonnée");
+            let focused = active.is_some_and(|a| {
+                ours.as_ref()
+                    .is_some_and(|o| a.window_id() == o.window_id())
+            });
+            drop(ours);
+            if !focused {
+                let shown_at = *self.shown_at.lock().expect("shown_at empoisonné");
+                if shown_at.is_some_and(|at| at.elapsed() >= panel::GRACE) {
+                    let mut panel = self.panel.lock().expect("panel empoisonné");
+                    panel.invalidate();
+                    panel.blur_hidden = Some((0, Instant::now()));
+                    drop(panel);
+                    self.close_panel(cx);
+                }
+            }
+        }
+
+        // --- Titre du tray ---
+        let stats = self.shared.stats_snapshot();
+        self.tray.set_title(&title_for(&stats));
+
+        // --- Poll LiteLLM quand l'intervalle est écoulé. ---
+        let due = {
+            let last = *self.shared.last_poll.lock().expect("last_poll empoisonné");
+            last.elapsed() >= Duration::from_secs(self.shared.refresh_secs())
+        };
+        if due {
+            if let Some(view) = self.view.lock().expect("vue empoisonnée").clone() {
+                view.update(cx, |view, cx| view.refresh_now(cx));
+            } else if self
+                .shared
+                .client
+                .lock()
+                .expect("client empoisonné")
+                .is_some()
+                && !*self
+                    .shared
+                    .refreshing
+                    .lock()
+                    .expect("refreshing empoisonné")
+            {
+                // Pas de fenêtre ouverte : le cycle tourne quand même pour
+                // garder le titre du tray à jour.
+                let shared = self.shared.clone();
+                let client = self
+                    .shared
+                    .client
+                    .lock()
+                    .expect("client empoisonné")
+                    .clone()
+                    .expect("client vérifié ci-dessus");
+                let previous: Stats = shared.stats_snapshot();
+                *shared.refreshing.lock().expect("refreshing empoisonné") = true;
+                *shared.last_poll.lock().expect("last_poll empoisonné") = Instant::now();
+                cx.background_executor()
+                    .spawn(async move {
+                        let stats = client.fetch_stats(&previous);
+                        *shared.stats.lock().expect("stats empoisonnées") = stats;
+                        *shared.refreshing.lock().expect("refreshing empoisonné") = false;
+                    })
+                    .detach();
+            }
+        }
+    }
+}
+
+fn main() {
+    let data_dir = ember_gpui::settings::data_dir();
+    let store = Arc::new(SettingsStore::load(
+        data_dir.map(|dir| dir.join("settings.json")),
+    ));
+    let shared = SharedState::new(store);
+    let tray = Arc::new(Tray::new().expect("création du tray impossible"));
+
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        cx.set_quit_mode(QuitMode::Explicit);
+        #[cfg(target_os = "macos")]
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+
+        let manager = Arc::new(PanelManager {
+            shared: shared.clone(),
+            tray: tray.clone(),
+            window: Mutex::new(None),
+            view: Mutex::new(None),
+            panel: Mutex::new(PanelState::default()),
+            shown_at: Mutex::new(None),
+        });
+
+        // Linux (pas de tray) : le panneau est visible directement.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bounds = manager.bounds_under_tray(cx, None);
+            manager.open_panel(cx, bounds);
+        }
+
+        // Premier rafraîchissement immédiat, même sans fenêtre ouverte.
+        {
+            let shared = shared.clone();
+            let client = shared.client.lock().expect("client empoisonné").clone();
+            if let Some(client) = client {
+                let previous = shared.stats_snapshot();
+                *shared.refreshing.lock().expect("refreshing empoisonné") = true;
+                *shared.last_poll.lock().expect("last_poll empoisonné") = Instant::now();
+                cx.background_executor()
+                    .spawn(async move {
+                        let stats = client.fetch_stats(&previous);
+                        *shared.stats.lock().expect("stats empoisonnées") = stats;
+                        *shared.refreshing.lock().expect("refreshing empoisonné") = false;
+                    })
+                    .detach();
+            }
+        }
+
+        let manager_loop = manager.clone();
+        cx.spawn(async move |cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            cx.update(|cx| manager_loop.tick(cx));
+        })
+        .detach();
+    });
+}
