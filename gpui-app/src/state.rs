@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use shared::{Activity, HistoryDay, Stats, WeekDetails};
+use shared::{Activity, HistoryDay, ModelUsage, Stats, WeekDetails};
 
 use crate::{litellm::Client, settings::SettingsStore};
 
@@ -43,6 +43,15 @@ pub struct SharedState {
     pub history_error: Mutex<Option<String>>,
     pub activity: Mutex<Option<Activity>>,
     pub activity_error: Mutex<Option<String>>,
+    /// Détail du jour sélectionné dans l'Historique : (date, usage par
+    /// modèle). `None` = pas encore chargé pour le jour sélectionné.
+    /// Pour aujourd'hui, il est rempli depuis les stats (pas de requête
+    /// réseau) ; pour un jour passé, via `fetch_day_usage`.
+    pub day_usage: Mutex<Option<(String, Vec<ModelUsage>)>>,
+    /// (date, message) de l'erreur du dernier chargement du détail.
+    pub day_usage_error: Mutex<Option<(String, String)>>,
+    /// Date dont le détail est en cours de chargement, s'il y en a une.
+    pub day_usage_loading: Mutex<Option<String>>,
     pub settings_msg: Mutex<Option<String>>,
     pub last_poll: Mutex<Instant>,
     /// Dernier facteur d'échelle observé (pour convertir le rectangle du
@@ -66,6 +75,9 @@ impl SharedState {
             history_error: Mutex::new(None),
             activity: Mutex::new(None),
             activity_error: Mutex::new(None),
+            day_usage: Mutex::new(None),
+            day_usage_error: Mutex::new(None),
+            day_usage_loading: Mutex::new(None),
             settings_msg: Mutex::new(None),
             last_poll: Mutex::new(Instant::now() - std::time::Duration::from_secs(3600)),
             last_scale: Mutex::new(1.0),
@@ -103,6 +115,12 @@ impl SharedState {
         *self.week.lock().expect("semaine empoisonnée") = None;
         *self.history.lock().expect("historique empoisonné") = None;
         *self.activity.lock().expect("activité empoisonnée") = None;
+        *self.day_usage.lock().expect("détail empoisonné") = None;
+        *self.day_usage_error.lock().expect("erreur empoisonnée") = None;
+        *self
+            .day_usage_loading
+            .lock()
+            .expect("chargement empoisonné") = None;
     }
 
     pub fn stats_snapshot(&self) -> Stats {

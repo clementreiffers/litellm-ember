@@ -1,5 +1,7 @@
+pub mod activity;
 pub mod app;
 pub mod budget;
+pub mod donut;
 pub mod history;
 pub mod layout;
 pub mod litellm;

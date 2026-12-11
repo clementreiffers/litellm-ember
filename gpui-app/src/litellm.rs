@@ -486,26 +486,43 @@ impl Client {
         Ok(aggregate_totals(&summary))
     }
 
-    /// Lignes détaillées de la journée locale (bornes UTC de la journée).
-    fn fetch_today_rows(&self) -> Result<(NaiveDate, Vec<LogRow>), String> {
-        let now = Local::now();
-        let today = now.date_naive();
-        let start = today
+    /// Lignes détaillées d'une journée locale donnée (bornes UTC de la
+    /// journée) : même endpoint que pour aujourd'hui, avec la date en
+    /// paramètre — c'est comme ça que l'app Tauri récupère le détail
+    /// d'un jour de l'historique (`day_usage`).
+    fn fetch_day_rows(&self, date: NaiveDate) -> Result<Vec<LogRow>, String> {
+        let start = date
             .and_hms_opt(0, 0, 0)
             .and_then(|d| d.and_local_timezone(Local).earliest())
             .map(|d| d.with_timezone(&Utc).date_naive())
-            .unwrap_or(now.with_timezone(&Utc).date_naive());
-        let end = now.with_timezone(&Utc).date_naive() + Duration::days(1);
+            .unwrap_or(date);
+        let end = date + Duration::days(1);
         let path = self.scoped_path(format!(
             "/spend/logs?summarize=false&start_date={start}&end_date={end}"
         ));
-        let rows: Vec<LogRow> = self.get(&path)?;
-        Ok((today, rows))
+        self.get(&path)
+    }
+
+    /// Lignes détaillées de la journée locale (bornes UTC de la journée).
+    fn fetch_today_rows(&self) -> Result<(NaiveDate, Vec<LogRow>), String> {
+        let today = Local::now().date_naive();
+        Ok((today, self.fetch_day_rows(today)?))
     }
 
     pub fn fetch_today(&self) -> Result<Vec<ModelUsage>, String> {
         let (today, rows) = self.fetch_today_rows()?;
         Ok(aggregate_today(&rows, today, &Local))
+    }
+
+    /// Usage par modèle d'une journée donnée (YYYY-MM-DD, locale) :
+    /// sert au détail du jour sélectionné dans l'Historique. Même
+    /// agrégation que pour aujourd'hui ; une journée sans consommation
+    /// renvoie une liste vide, pas une erreur.
+    pub fn fetch_day_usage(&self, date: &str) -> Result<Vec<ModelUsage>, String> {
+        let date = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .map_err(|_| format!("Date invalide : {date}"))?;
+        let rows = self.fetch_day_rows(date)?;
+        Ok(aggregate_today(&rows, date, &Local))
     }
 
     pub fn fetch_activity(&self) -> Result<Activity, String> {
@@ -715,5 +732,30 @@ mod tests {
         assert_eq!(key_mock.hits(), 1);
         let _ = c.fetch_models(None).unwrap();
         assert_eq!(logs_mock.hits(), 1);
+    }
+
+    #[test]
+    fn day_usage_aggregates_a_given_day_like_today() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/spend/logs").query_param("summarize", "false");
+            then.status(200).json_body(serde_json::json!([
+                {"model": "openai/gpt-6-sol", "spend": 1.5, "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150, "startTime": "2026-12-10T10:00:00Z", "status": "success"},
+                {"model": "openai/gpt-6-sol", "spend": 0.5, "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "startTime": "2026-12-10T11:00:00Z", "status": "success"},
+                {"model": "anthropic/claude-x", "spend": 2.0, "prompt_tokens": 200, "completion_tokens": 0, "total_tokens": 200, "startTime": "2026-12-10T12:00:00Z", "status": "success"}
+            ]));
+        });
+        let c = client(&server);
+        let usage = c.fetch_day_usage("2026-12-10").unwrap();
+        assert_eq!(usage.len(), 2);
+        // Tri par tokens décroissants (`aggregate_today`).
+        assert_eq!(usage[0].model, "claude-x");
+        assert_eq!(usage[0].total_tokens, 200);
+        assert_eq!(usage[0].spend, 2.0);
+        assert_eq!(usage[1].model, "gpt-6-sol");
+        assert_eq!(usage[1].requests, 2);
+        assert_eq!(usage[1].total_tokens, 165);
+        assert_eq!(usage[1].spend, 2.0);
+        assert!(c.fetch_day_usage("pas-une-date").is_err());
     }
 }

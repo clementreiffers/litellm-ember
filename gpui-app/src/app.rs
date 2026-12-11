@@ -8,42 +8,44 @@
 //! l'instant.
 //!
 //! Visualisations portées de l'app Tauri (`ui/src/`) : jauge de budget dans
-//! l'en-tête (voir `render()`), barres de dépenses par modèle et
-//! répartition prompt / completion dans Consommation (`chart.rs`), calendrier
+//! l'en-tête (voir `render()`), donut des tokens par modèle et barres
+//! « Tokens par modèle » / « $ par modèle » dans Consommation et dans le
+//! détail du jour de l'Historique (`chart.rs`, `daily_view.rs`), calendrier
 //! façon GitHub des 30 derniers jours, comparaison aujourd'hui / hier et
-//! colonnes d'évolution dans Historique (`history.rs`, `details.rs`).
-//! Le donut SVG des tokens par modèle n'est pas reproduit (pas de SVG dans
-//! gpui-kit) : les mêmes données sont montrées en barres.
+//! colonnes d'évolution dans Historique (`history.rs`, `details.rs`),
+//! onglet Activité comme Tauri (KPI, cache de prompts, tableau par modèle,
+//! rythme horaire, requête la plus chère — `details.rs`), formulaire des
+//! Paramètres comme Tauri (`settings.rs`, sans les sections Mises à jour
+//! et harnais, non portées).
 //!
-//! La vue est un simple rendu de `SharedState` : la fenêtre peut être
-//! fermée et rouverte par la bascule du tray sans perdre l'état.
-//!
-//! Règles de mise en page (décembre 2026, retouche après la capture de
-//! Clément : montants tronqués, onglets incohérents, sections tassées) :
-//! les montants sont toujours dans une colonne fixe alignée à droite
-//! (`row`, `model_row`), les libellés se tronquent avec une ellipse, les
-//! barres utilisent des largeurs relatives (`relative`, jamais de pixels
-//! codés en dur), les sections sont des cartes (`.card` Tauri) avec un
-//! titre en petites majuscules, les onglets forment un contrôle segmenté
-//! sombre et les boutons secondaires sont sombres (`dark_button`) — le
-//! `Button` gpui-kit par défaut rend une pastille claire, incohérente
-//! avec le thème sombre. Le contenu des onglets défile verticalement.
+//! Ce qui n'est toujours pas porté : le donut n'existait pas en GPUI (pas
+//! de SVG) — il est dessiné au canvas GPUI (`donut.rs` pour la géométrie) ;
+//! les notifications macOS et le metteur à jour intégré ne le sont pas non
+//! plus ; les seuils sont enregistrés mais n'envoient rien pour l'instant,
+//! et le bouton « Envoyer une notification de test » est omis (voir
+//! `render_settings`).
 
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::*;
-use shared::SettingsInput;
+use shared::{KeySource, ModelUsage, SettingsInput};
 
 use crate::{
+    activity::{
+        cache_rate_label, error_color, error_pct, fmt_cost, fmt_ms, prompt_cache_message,
+        prompt_cache_rate, sorted_prompt_cache_models,
+    },
     budget::{budget_color, fmt_tokens},
+    donut::{donut_segments, donut_total},
     history::{
         calendar_cells, calendar_total, cell_color, column_height_pct, day_label,
         today_vs_yesterday, weekday_offset, BAR_COLORS, COLUMN_COLOR, COLUMN_TODAY_COLOR,
         COMPLETION_COLOR, PROMPT_COLOR,
     },
     layout::{bar_fill_fraction, split_fractions},
+    settings::parse_increase_settings,
     state::{SharedState, Tab},
 };
 
@@ -54,6 +56,12 @@ pub struct EmberView {
     refresh_input: Entity<InputState>,
     notify_info_input: Entity<InputState>,
     notify_critical_input: Entity<InputState>,
+    increase_percent_input: Entity<InputState>,
+    increase_min_input: Entity<InputState>,
+    /// « Prévenir quand le budget atteint un seuil » (case du formulaire).
+    notif_enabled: bool,
+    /// « Prévenir en cas de hausse inhabituelle des dépenses » (case).
+    increase_enabled: bool,
 }
 
 impl EmberView {
@@ -61,14 +69,11 @@ impl EmberView {
         let settings = shared.store.get();
         let base_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://litellm.example.com")
+                .placeholder("https://…/llm")
                 .default_value(&settings.base_url)
         });
-        let api_key_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Clé API (Trousseau macOS)")
-                .masked(true)
-        });
+        let api_key_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("sk-…").masked(true));
         let refresh_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("30")
@@ -84,6 +89,16 @@ impl EmberView {
                 .placeholder("75")
                 .default_value(settings.notify_critical_percent.to_string())
         });
+        let increase_percent_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("50")
+                .default_value(settings.spend_increase.percent.to_string())
+        });
+        let increase_min_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("3")
+                .default_value(settings.spend_increase.min_usd.to_string())
+        });
         Self {
             shared,
             base_url_input,
@@ -91,7 +106,59 @@ impl EmberView {
             refresh_input,
             notify_info_input,
             notify_critical_input,
+            increase_percent_input,
+            increase_min_input,
+            notif_enabled: settings.notifications_enabled,
+            increase_enabled: settings.spend_increase.enabled,
         }
+    }
+
+    /// Recrée les champs du formulaire depuis les paramètres enregistrés
+    /// (utilisé par « Annuler » et après un enregistrement réussi pour
+    /// vider le champ de clé). `InputState` n'expose pas de méthode pour
+    /// changer sa valeur : on recrée l'entité, comme dans `new()`.
+    fn reset_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.shared.store.get();
+        let base_url = settings.base_url.clone();
+        let refresh = settings.refresh_secs.to_string();
+        let notify_info = settings.notify_info_percent.to_string();
+        let notify_critical = settings.notify_critical_percent.to_string();
+        let increase_percent = settings.spend_increase.percent.to_string();
+        let increase_min = settings.spend_increase.min_usd.to_string();
+        self.base_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://…/llm")
+                .default_value(&base_url)
+        });
+        self.api_key_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("sk-…").masked(true));
+        self.refresh_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("30")
+                .default_value(&refresh)
+        });
+        self.notify_info_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("50")
+                .default_value(&notify_info)
+        });
+        self.notify_critical_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("75")
+                .default_value(&notify_critical)
+        });
+        self.increase_percent_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("50")
+                .default_value(&increase_percent)
+        });
+        self.increase_min_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("3")
+                .default_value(&increase_min)
+        });
+        self.notif_enabled = settings.notifications_enabled;
+        self.increase_enabled = settings.spend_increase.enabled;
     }
 
     /// Lance un rafraîchissement LiteLLM en arrière-plan (sans bloquer l'UI).
@@ -245,13 +312,194 @@ impl EmberView {
         cx.notify();
     }
 
-    fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let current = self.shared.store.get();
-        let parse_u32 = |s: &str, fallback: u32| s.trim().parse().unwrap_or(fallback);
+    /// Sélectionne un jour du calendrier et charge son détail (donut,
+    /// tokens, $). Pour aujourd'hui, les données sont déjà dans les
+    /// stats : pas de requête réseau. Pour un jour passé, le détail est
+    /// récupéré avec le même mécanisme que pour aujourd'hui
+    /// (`fetch_day_usage`). Un clic sur un jour dont le chargement a
+    /// échoué relance la récupération.
+    fn select_day(&mut self, cx: &mut Context<Self>, date: String) {
+        let changed = self
+            .shared
+            .selected_day
+            .lock()
+            .expect("jour empoisonné")
+            .replace(date.clone())
+            != Some(date.clone());
+        if changed {
+            *self.shared.day_usage.lock().expect("détail empoisonné") = None;
+            *self
+                .shared
+                .day_usage_error
+                .lock()
+                .expect("erreur empoisonnée") = None;
+        } else {
+            // Même jour re-cliqué : une erreur précédente est effacée pour
+            // permettre une nouvelle tentative.
+            if self
+                .shared
+                .day_usage_error
+                .lock()
+                .expect("erreur empoisonnée")
+                .as_ref()
+                .is_some_and(|(d, _)| d == &date)
+            {
+                *self
+                    .shared
+                    .day_usage_error
+                    .lock()
+                    .expect("erreur empoisonnée") = None;
+            }
+        }
+        self.load_day_detail(cx, date);
+        cx.notify();
+    }
+
+    /// Charge le détail d'un jour, sauf s'il est déjà chargé ou en cours
+    /// de chargement pour ce jour, ou si son chargement a échoué (la
+    /// nouvelle tentative passe par `select_day`). Appelé depuis le rendu
+    /// de l'Historique et depuis le clic sur une case : les gardes
+    /// empêchent les chargements en boucle.
+    fn load_day_detail(&self, cx: &mut Context<Self>, date: String) {
+        if self
+            .shared
+            .day_usage
+            .lock()
+            .expect("détail empoisonné")
+            .as_ref()
+            .is_some_and(|(d, _)| d == &date)
+        {
+            return;
+        }
+        if self
+            .shared
+            .day_usage_loading
+            .lock()
+            .expect("chargement empoisonné")
+            .as_ref()
+            .is_some_and(|d| d == &date)
+        {
+            return;
+        }
+        if self
+            .shared
+            .day_usage_error
+            .lock()
+            .expect("erreur empoisonnée")
+            .as_ref()
+            .is_some_and(|(d, _)| d == &date)
+        {
+            return;
+        }
+        // Aujourd'hui : les données sont déjà dans les stats.
+        if self.shared.stats_snapshot().today_date.as_deref() == Some(date.as_str()) {
+            let today = self.shared.stats_snapshot().today;
+            *self.shared.day_usage.lock().expect("détail empoisonné") = Some((date, today));
+            return;
+        }
+        let Some(client) = self
+            .shared
+            .client
+            .lock()
+            .expect("client empoisonné")
+            .clone()
+        else {
+            *self
+                .shared
+                .day_usage_error
+                .lock()
+                .expect("erreur empoisonnée") =
+                Some((date, crate::state::UNCONFIGURED_ERROR.to_string()));
+            return;
+        };
+        *self
+            .shared
+            .day_usage_loading
+            .lock()
+            .expect("chargement empoisonné") = Some(date.clone());
+        let shared = self.shared.clone();
+        cx.spawn(async move |this, cx| {
+            let fetch_date = date.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.fetch_day_usage(&fetch_date) })
+                .await;
+            let _ = this.update(cx, |_, cx| {
+                // Ne garde le résultat que si ce jour est toujours celui
+                // en cours de chargement (l'utilisateur a pu cliquer
+                // ailleurs entre-temps).
+                let mut loading = shared
+                    .day_usage_loading
+                    .lock()
+                    .expect("chargement empoisonné");
+                if loading.as_deref() != Some(date.as_str()) {
+                    return;
+                }
+                *loading = None;
+                drop(loading);
+                match result {
+                    Ok(usage) => {
+                        *shared.day_usage.lock().expect("détail empoisonné") =
+                            Some((date.clone(), usage));
+                        *shared.day_usage_error.lock().expect("erreur empoisonnée") = None;
+                    }
+                    Err(e) => {
+                        *shared.day_usage_error.lock().expect("erreur empoisonnée") =
+                            Some((date, e));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Enregistre le formulaire, avec la même validation que le formulaire
+    /// Tauri (`ui/src/settings.rs`) : les champs invalides affichent un
+    /// message au lieu d'être silencieusement remplacés par l'ancienne
+    /// valeur. En cas de succès, le champ de clé est vidé (la clé n'est
+    /// jamais relue) et un rafraîchissement est lancé si la source de
+    /// données a changé.
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parse_u32 = |s: &str| s.trim().parse::<u32>();
+        let refresh_secs = match parse_u32(&self.refresh_input.read(cx).value()) {
+            Ok(v) => v,
+            Err(_) => {
+                *self.shared.settings_msg.lock().expect("message empoisonné") =
+                    Some("La fréquence doit être un nombre entier de secondes".to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let (notify_info_percent, notify_critical_percent) = match (
+            parse_u32(&self.notify_info_input.read(cx).value()),
+            parse_u32(&self.notify_critical_input.read(cx).value()),
+        ) {
+            (Ok(info), Ok(critical)) => (info, critical),
+            _ => {
+                *self.shared.settings_msg.lock().expect("message empoisonné") =
+                    Some("Les seuils de notification doivent être des nombres entiers".to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let spend_increase = match parse_increase_settings(
+            self.increase_enabled,
+            &self.increase_percent_input.read(cx).value(),
+            &self.increase_min_input.read(cx).value(),
+        ) {
+            Ok(settings) => settings,
+            Err(error) => {
+                *self.shared.settings_msg.lock().expect("message empoisonné") =
+                    Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
         let input = SettingsInput {
-            spend_increase: current.spend_increase,
+            spend_increase,
             base_url: self.base_url_input.read(cx).value().to_string(),
-            refresh_secs: parse_u32(&self.refresh_input.read(cx).value(), current.refresh_secs),
+            refresh_secs,
             api_key: {
                 let v = self.api_key_input.read(cx).value().to_string();
                 if v.trim().is_empty() {
@@ -261,15 +509,9 @@ impl EmberView {
                 }
             },
             clear_key: false,
-            notifications_enabled: current.notifications_enabled,
-            notify_info_percent: parse_u32(
-                &self.notify_info_input.read(cx).value(),
-                current.notify_info_percent,
-            ),
-            notify_critical_percent: parse_u32(
-                &self.notify_critical_input.read(cx).value(),
-                current.notify_critical_percent,
-            ),
+            notifications_enabled: self.notif_enabled,
+            notify_info_percent,
+            notify_critical_percent,
         };
         match self.shared.store.save(input) {
             Ok(changed) => {
@@ -277,6 +519,10 @@ impl EmberView {
                     self.shared.set_client_from_settings();
                     self.shared.reset_tab_data();
                 }
+                // Recrée les champs depuis les valeurs enregistrées : le
+                // champ de clé est ainsi vidé (la clé n'est jamais relue,
+                // comme dans le formulaire Tauri).
+                self.reset_inputs(window, cx);
                 *self.shared.settings_msg.lock().expect("message empoisonné") =
                     Some("Paramètres enregistrés.".to_string());
                 self.refresh_now(cx);
@@ -286,6 +532,15 @@ impl EmberView {
             }
         }
         cx.notify();
+    }
+
+    /// « Annuler » : dans Tauri, Paramètres est une modale et Annuler la
+    /// ferme ; en GPUI c'est un onglet, donc Annuler réinitialise les
+    /// champs aux valeurs enregistrées (et revient à Consommation).
+    fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_inputs(window, cx);
+        *self.shared.settings_msg.lock().expect("message empoisonné") = None;
+        self.set_tab(Tab::Usage, cx);
     }
 
     fn clear_key(&mut self, cx: &mut Context<Self>) {
@@ -370,7 +625,7 @@ impl EmberView {
         id: &'static str,
         label: &str,
         cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
         div()
             .id(id)
@@ -385,22 +640,68 @@ impl EmberView {
             .border_color(rgba(0xffffff2e))
             .text_color(rgb(0xf5f5f7))
             .child(label.to_string())
-            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
     }
 
-    /// Ligne de consommation d'un modèle sur la journée : nom du modèle
-    /// (tronqué) et montant aligné à droite sur la première ligne, détail
-    /// « N req. · X in / Y out » en secondaire dessous. Aucune
-    /// information n'est perdue : le nom complet reste sur sa propre
-    /// ligne, les statistiques sur la seconde.
-    fn model_row(name: &str, detail: &str, value: String) -> impl IntoElement {
-        div().flex().flex_col().child(Self::row(name, value)).child(
-            div()
-                .text_sm()
-                .text_color(rgb(0x9a9aad))
-                .truncate()
-                .child(detail.to_string()),
-        )
+    /// Bouton secondaire désactivé (texte grisé, sans action) : par
+    /// exemple « Supprimer la clé » quand aucune clé n'est enregistrée.
+    fn dark_button_disabled(id: &'static str, label: &str) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgba(0xffffff0a))
+            .border_1()
+            .border_color(rgba(0xffffff14))
+            .text_color(rgb(0x8e8e93))
+            .child(label.to_string())
+    }
+
+    /// Case à cocher du formulaire, comme `.check` dans `ui/style.css`.
+    /// (Le `Checkbox` gpui-kit ne peut pas muter la vue depuis son
+    /// `on_click` — il ne reçoit ni l'entité ni la fenêtre — donc la case
+    /// est un `div` cliquable comme les onglets et les boutons sombres.)
+    fn check_row(
+        &self,
+        id: &'static str,
+        label: &str,
+        checked: bool,
+        cx: &mut Context<Self>,
+        on_toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(if checked {
+                        rgb(0x7c5cff)
+                    } else {
+                        rgba(0xffffff40)
+                    })
+                    .bg(if checked {
+                        rgb(0x7c5cff)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_color(rgb(0xffffff))
+                    .child(if checked { "✓" } else { "" }),
+            )
+            .child(div().child(label.to_string()))
+            .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
     }
 
     /// Onglet du contrôle segmenté, comme `.tabs button` dans
@@ -442,15 +743,15 @@ impl EmberView {
             .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
     }
 
-    /// Barre horizontale de dépense par modèle, comme `Bars` dans
-    /// `ui/src/chart.rs` : largeur relative au modèle le plus dépensier,
-    /// donc relative à la piste — jamais une largeur fixe en pixels.
-    fn spend_bar(name: &str, value: f64, max: f64, color: u32) -> impl IntoElement {
+    /// Barre horizontale, comme `Bars` dans `ui/src/chart.rs` : libellé
+    /// déjà formaté (montant, tokens…), largeur relative au maximum, donc
+    /// relative à la piste — jamais une largeur fixe en pixels.
+    fn bar_row(name: &str, label: String, value: f64, max: f64, color: u32) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(Self::row(name, format!("${:.2}", value)))
+            .child(Self::row(name, label))
             .child(
                 div()
                     .w_full()
@@ -468,6 +769,276 @@ impl EmberView {
             )
     }
 
+    /// Barre de dépense par modèle, comme `Bars` dans `ui/src/chart.rs`.
+    fn spend_bar(name: &str, value: f64, max: f64, color: u32) -> impl IntoElement {
+        Self::bar_row(name, format!("${:.2}", value), value, max, color)
+    }
+
+    /// Point d'un cercle (angles en degrés, 0° = est, sens horaire,
+    /// axe y vers le bas — comme en SVG).
+    fn circle_point(center: Point<Pixels>, radius: f32, angle_deg: f64) -> Point<Pixels> {
+        let angle = angle_deg.to_radians() as f32;
+        point(
+            center.x + px(radius * angle.cos()),
+            center.y + px(radius * angle.sin()),
+        )
+    }
+
+    /// Chemin d'arc de cercle, tracé au trait (`stroke`) : un segment du
+    /// donut. `None` si le chemin ne peut pas être construit.
+    fn arc_path(
+        center: Point<Pixels>,
+        radius: f32,
+        start_deg: f64,
+        end_deg: f64,
+        width: f32,
+    ) -> Option<Path> {
+        let sweep = end_deg - start_deg;
+        if sweep <= 0.0 {
+            return None;
+        }
+        let mut builder = PathBuilder::stroke(px(width));
+        let radii = point(px(radius), px(radius));
+        if sweep >= 359.9 {
+            // Cercle presque complet : deux demi-cercles (un seul arc de
+            // 360° ne se construit pas).
+            builder.move_to(Self::circle_point(center, radius, 0.0));
+            builder.arc_to(
+                radii,
+                px(0.0),
+                false,
+                true,
+                Self::circle_point(center, radius, 180.0),
+            );
+            builder.arc_to(
+                radii,
+                px(0.0),
+                false,
+                true,
+                Self::circle_point(center, radius, 360.0),
+            );
+        } else {
+            builder.move_to(Self::circle_point(center, radius, start_deg));
+            builder.arc_to(
+                radii,
+                px(0.0),
+                sweep > 180.0,
+                true,
+                Self::circle_point(center, radius, end_deg),
+            );
+        }
+        builder.build().ok()
+    }
+
+    /// Chemin du cercle complet (anneau de fond du donut).
+    fn circle_path(center: Point<Pixels>, radius: f32, width: f32) -> Option<Path> {
+        Self::arc_path(center, radius, 0.0, 360.0, width)
+    }
+
+    /// Donut des tokens par modèle, comme `Donut` dans `ui/src/chart.rs`
+    /// (SVG 120×120, rayon 42, épaisseur 14, rotation -90°). GPUI n'a
+    /// pas de SVG : le donut est dessiné au canvas GPUI, avec la même
+    /// géométrie (`donut.rs`), et le total au centre est une superposition
+    /// de `div` (le texte reste dans le pipeline normal). `size_px` est
+    /// le côté affiché (112 px dans Consommation, 96 px dans le détail
+    /// d'un jour — `.donut` et `.day-recap .donut` dans `ui/style.css`).
+    fn donut_chart(values: &[f64], size_px: f32) -> impl IntoElement {
+        let segments = donut_segments(values);
+        let total = donut_total(values);
+        let scale = size_px / 120.0;
+        let radius = 42.0 * scale;
+        let width = 14.0 * scale;
+        let center = point(px(size_px / 2.0), px(size_px / 2.0));
+        div()
+            .relative()
+            .size(px(size_px))
+            .flex_none()
+            .child(canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    if let Some(ring) = Self::circle_path(center, radius, width) {
+                        window.paint_path(ring, rgba(0xffffff1f));
+                    }
+                    for segment in &segments {
+                        if let Some(path) = Self::arc_path(
+                            center,
+                            radius,
+                            segment.start_deg,
+                            segment.end_deg,
+                            width,
+                        ) {
+                            window.paint_path(path, rgb(segment.color));
+                        }
+                    }
+                },
+            ))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size(px(size_px))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xf2f2f7))
+                            .child(fmt_tokens(total as u64)),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x8e8e93)).child("tokens")),
+            )
+    }
+
+    /// Détail d'une journée (`DailyBreakdown` dans `ui/src/daily_view.rs`) :
+    /// donut + gros total $ du jour + tokens + répartition entrée / sortie,
+    /// puis barres « Tokens par modèle » et « $ par modèle ». Utilisé par
+    /// l'onglet Consommation (aujourd'hui) et par le détail du jour
+    /// sélectionné dans l'Historique. `usage` est trié par tokens
+    /// décroissants (`aggregate_today`) ; les barres de $ sont triées par
+    /// montant décroissant, comme dans l'original.
+    fn day_breakdown(usage: &[ModelUsage], donut_size: f32) -> impl IntoElement {
+        let total_spend: f64 = usage.iter().map(|m| m.spend).sum();
+        let total_tokens: u64 = usage.iter().map(|m| m.total_tokens).sum();
+        let prompt: u64 = usage.iter().map(|m| m.prompt_tokens).sum();
+        let completion: u64 = usage.iter().map(|m| m.completion_tokens).sum();
+        let (prompt_frac, completion_frac) = split_fractions(prompt, completion);
+        let token_values: Vec<f64> = usage
+            .iter()
+            .filter(|m| m.total_tokens > 0)
+            .map(|m| m.total_tokens as f64)
+            .collect();
+        let mut spend_rows: Vec<&ModelUsage> = usage.iter().filter(|m| m.spend > 0.0).collect();
+        spend_rows.sort_by(|a, b| b.spend.total_cmp(&a.spend));
+        let max_tokens = token_values.iter().fold(0.0_f64, |a, b| a.max(*b));
+        let max_spend = spend_rows.first().map(|m| m.spend).unwrap_or(0.0);
+        let mut token_bars = div().flex().flex_col().gap_2();
+        for (i, model) in usage.iter().filter(|m| m.total_tokens > 0).enumerate() {
+            token_bars = token_bars.child(Self::bar_row(
+                &model.model,
+                fmt_tokens(model.total_tokens),
+                model.total_tokens as f64,
+                max_tokens,
+                BAR_COLORS[i % BAR_COLORS.len()],
+            ));
+        }
+        let mut spend_bars = div().flex().flex_col().gap_2();
+        for (i, model) in spend_rows.iter().enumerate() {
+            spend_bars = spend_bars.child(Self::spend_bar(
+                &model.model,
+                model.spend,
+                max_spend,
+                BAR_COLORS[i % BAR_COLORS.len()],
+            ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .items_center()
+                    .child(Self::donut_chart(&token_values, donut_size))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(format!("${total_spend:.2}")),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0x9a9aad))
+                                    .child(format!("{} tokens", fmt_tokens(total_tokens))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(rgb(0x2a2a35))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .h(px(8.0))
+                                            .w(relative(prompt_frac))
+                                            .bg(rgb(PROMPT_COLOR)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .h(px(8.0))
+                                            .w(relative(completion_frac))
+                                            .bg(rgb(COMPLETION_COLOR)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .text_sm()
+                                    .text_color(rgb(0x9a9aad))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(PROMPT_COLOR)),
+                                            )
+                                            .child(format!("Entrée {}", fmt_tokens(prompt))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(COMPLETION_COLOR)),
+                                            )
+                                            .child(format!("sortie {}", fmt_tokens(completion))),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(Self::section_title("Tokens par modèle"))
+                    .child(token_bars),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(Self::section_title("$ par modèle"))
+                    .child(spend_bars),
+            )
+    }
+
     fn render_usage(&self, cx: &mut Context<Self>) -> AnyElement {
         let stats = self.shared.stats_snapshot();
         let refreshing = *self
@@ -475,7 +1046,8 @@ impl EmberView {
             .refreshing
             .lock()
             .expect("refreshing empoisonné");
-        let mut rows = div().flex().flex_col().gap_2();
+        let today = Self::day_breakdown(&stats.today, 112.0);
+        let mut today_card = Self::card().child(Self::section_title("Aujourd'hui"));
         if stats.today.is_empty() {
             // Données chargées mais journée vide = vraiment $0 aujourd'hui ;
             // jamais chargées = configuration ou réseau à vérifier.
@@ -484,87 +1056,10 @@ impl EmberView {
             } else {
                 "Données non chargées — vérifiez l’endpoint et la clé API dans Paramètres."
             };
-            rows = rows.child(div().text_color(rgb(0x9a9aad)).child(message));
+            today_card = today_card.child(div().text_color(rgb(0x9a9aad)).child(message));
+        } else {
+            today_card = today_card.child(today);
         }
-        for model in &stats.today {
-            rows = rows.child(Self::model_row(
-                &model.model,
-                &format!(
-                    "{} req. · {} in / {} out",
-                    model.requests,
-                    fmt_tokens(model.prompt_tokens),
-                    fmt_tokens(model.completion_tokens)
-                ),
-                format!("${:.2}", model.spend),
-            ));
-        }
-        // Répartition prompt / completion du jour (`TokenSplit`).
-        let prompt: u64 = stats.today.iter().map(|m| m.prompt_tokens).sum();
-        let completion: u64 = stats.today.iter().map(|m| m.completion_tokens).sum();
-        let (prompt_frac, completion_frac) = split_fractions(prompt, completion);
-        let split = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .w_full()
-                    .h(px(8.0))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(rgb(0x2a2a35))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .h(px(8.0))
-                            .w(relative(prompt_frac))
-                            .bg(rgb(PROMPT_COLOR)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .h(px(8.0))
-                            .w(relative(completion_frac))
-                            .bg(rgb(COMPLETION_COLOR)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .text_sm()
-                    .text_color(rgb(0x9a9aad))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded_full()
-                                    .bg(rgb(PROMPT_COLOR)),
-                            )
-                            .child(format!("Entrée {}", fmt_tokens(prompt))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded_full()
-                                    .bg(rgb(COMPLETION_COLOR)),
-                            )
-                            .child(format!("sortie {}", fmt_tokens(completion))),
-                    )
-                    .child(format!("{} tokens", fmt_tokens(prompt + completion))),
-            );
         // Barres de dépenses par modèle sur la période, triées par montant.
         let mut totals: Vec<_> = stats
             .models_total
@@ -586,12 +1081,7 @@ impl EmberView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                Self::card()
-                    .child(Self::section_title("Aujourd'hui"))
-                    .child(rows)
-                    .child(split),
-            )
+            .child(today_card)
             .child(
                 Self::card()
                     .child(Self::section_title("Coût de la période par modèle"))
@@ -608,7 +1098,7 @@ impl EmberView {
                     "Rafraîchir"
                 },
                 cx,
-                |this, cx| this.refresh_now(cx),
+                |this, _, cx| this.refresh_now(cx),
             ))
             .into_any_element()
     }
@@ -693,12 +1183,7 @@ impl EmberView {
                                 }
                                 let cell = cell.id(format!("history-day-{}", day.date)).on_click(
                                     cx.listener(move |this, _, _, cx| {
-                                        *this
-                                            .shared
-                                            .selected_day
-                                            .lock()
-                                            .expect("jour empoisonné") = Some(date.clone());
-                                        cx.notify();
+                                        this.select_day(cx, date.clone())
                                     }),
                                 );
                                 row = row.child(cell);
@@ -756,6 +1241,75 @@ impl EmberView {
                         .child(legend)
                         .child(div().text_sm().child(detail)),
                 );
+                // Détail du jour sélectionné (`DailyBreakdown` dans
+                // `ui/src/history.rs`) : donut, tokens et $ par modèle.
+                // Le détail d'un jour passé est récupéré avec le même
+                // mécanisme que pour aujourd'hui ; pour aujourd'hui il
+                // vient directement des stats.
+                if let Some(day) = detail_day {
+                    let date = day.date.clone();
+                    let known_spend = day.spend;
+                    let loading = self
+                        .shared
+                        .day_usage_loading
+                        .lock()
+                        .expect("chargement empoisonné")
+                        .as_deref()
+                        == Some(date.as_str());
+                    let error = self
+                        .shared
+                        .day_usage_error
+                        .lock()
+                        .expect("erreur empoisonnée")
+                        .clone()
+                        .filter(|(d, _)| d == &date)
+                        .map(|(_, e)| e);
+                    let usage = self
+                        .shared
+                        .day_usage
+                        .lock()
+                        .expect("détail empoisonné")
+                        .clone()
+                        .filter(|(d, _)| d == &date)
+                        .map(|(_, u)| u);
+                    let mut recap =
+                        Self::card().child(Self::section_title(&format!("Consommation · {date}")));
+                    if loading {
+                        recap = recap.child(
+                            div()
+                                .text_color(rgb(0x9a9aad))
+                                .child("Chargement des détails de tokens…"),
+                        );
+                    } else if let Some(error) = error {
+                        recap = recap.child(div().text_color(rgb(0xff6b6b)).child(error));
+                        if let Some(spend) = known_spend {
+                            recap = recap.child(div().text_color(rgb(0x9a9aad)).child(format!(
+                                "Total connu : ${spend:.2} (détails indisponibles)."
+                            )));
+                        }
+                    } else if let Some(usage) = usage {
+                        if usage.is_empty() {
+                            recap = recap.child(
+                                div()
+                                    .text_color(rgb(0x9a9aad))
+                                    .child("Aucune consommation retournée pour cette journée."),
+                            );
+                        } else {
+                            recap = recap.child(Self::day_breakdown(&usage, 96.0));
+                        }
+                    } else {
+                        // Pas encore chargé pour ce jour : lance la
+                        // récupération (protégée par les gardes de
+                        // `load_day_detail`, donc pas de boucle).
+                        self.load_day_detail(cx, date);
+                        recap = recap.child(
+                            div()
+                                .text_color(rgb(0x9a9aad))
+                                .child("Chargement des détails de tokens…"),
+                        );
+                    }
+                    content = content.child(recap);
+                }
             }
         }
         if let Some(week) = week {
@@ -908,6 +1462,53 @@ impl EmberView {
         content.into_any_element()
     }
 
+    /// Cellule d'un tableau (`.models` dans `ui/style.css`) : largeur
+    /// fixe alignée à droite, ou flexible (nom du modèle, tronqué).
+    fn table_cell(text: &str, width: Option<f32>, color: Option<u32>) -> impl IntoElement {
+        let mut cell = div().text_sm();
+        if let Some(w) = width {
+            cell = cell.w(px(w)).flex_none().text_right();
+        } else {
+            cell = cell.flex_1().truncate();
+        }
+        if let Some(c) = color {
+            cell = cell.text_color(rgb(c));
+        }
+        cell.child(text.to_string())
+    }
+
+    /// Indicateur de la grille KPI (`.kpi` dans `ui/style.css`) : valeur
+    /// 17 px en gras, libellé et sous-ligne en secondaire.
+    fn kpi(
+        label: &str,
+        value: String,
+        sub: Option<String>,
+        value_color: Option<u32>,
+    ) -> impl IntoElement {
+        let mut value_div = div().text_lg().font_weight(FontWeight::BOLD).child(value);
+        if let Some(c) = value_color {
+            value_div = value_div.text_color(rgb(c));
+        }
+        let mut cell = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .bg(rgba(0xffffff0d))
+            .rounded(px(10.0))
+            .p(px(9.0))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0x9a9aad))
+                    .child(label.to_string()),
+            )
+            .child(value_div);
+        if let Some(sub) = sub {
+            cell = cell.child(div().text_sm().text_color(rgb(0x9a9aad)).child(sub));
+        }
+        cell
+    }
+
     fn render_activity(&self) -> AnyElement {
         let activity = self
             .shared
@@ -930,72 +1531,340 @@ impl EmberView {
                 content = content.child(div().child("Chargement de l’activité…"));
             }
             Some(activity) => {
-                let mut stats_rows = div().flex().flex_col().gap_1();
-                stats_rows = stats_rows
-                    .child(Self::row("Requêtes", activity.requests.to_string()))
-                    .child(Self::row("Erreurs", activity.errors.to_string()))
-                    .child(Self::row(
-                        "Coût moyen / requête",
-                        format!("${:.4}", activity.avg_cost),
+                // « Aujourd'hui en un coup d'œil » (`ActivityTab` dans
+                // `ui/src/details.rs`) : grille KPI 2 lignes × 3.
+                let error_pct = error_pct(activity.requests, activity.errors);
+                let error_sub = if activity.errors > 0 {
+                    Some(format!(
+                        "{} échec{}",
+                        activity.errors,
+                        if activity.errors > 1 { "s" } else { "" }
                     ))
-                    .child(Self::row(
-                        "Tokens moyens / requête",
+                } else {
+                    None
+                };
+                let latency_sub = activity.ttft_p50_ms.map(|ttft| {
+                    format!(
+                        "p95 {} · 1er token {}",
+                        fmt_ms(activity.latency_p95_ms),
+                        fmt_ms(Some(ttft))
+                    )
+                });
+                let kpis = div()
+                    .grid()
+                    .grid_cols(3)
+                    .gap_2()
+                    .child(Self::kpi(
+                        "Requêtes",
+                        activity.requests.to_string(),
+                        None,
+                        None,
+                    ))
+                    .child(Self::kpi(
+                        "Coût moyen / req",
+                        fmt_cost(activity.avg_cost),
+                        None,
+                        None,
+                    ))
+                    .child(Self::kpi(
+                        "Tokens moyens / req",
                         format!("{:.0}", activity.avg_tokens),
+                        None,
+                        None,
+                    ))
+                    .child(Self::kpi(
+                        "Taux d'erreur",
+                        format!("{error_pct:.1} %"),
+                        error_sub,
+                        error_color(error_pct),
+                    ))
+                    .child(Self::kpi(
+                        "Cache de réponses LiteLLM",
+                        cache_rate_label(activity.cache_rate),
+                        None,
+                        None,
+                    ))
+                    .child(Self::kpi(
+                        "Latence p50 / p95",
+                        format!(
+                            "{} / {}",
+                            fmt_ms(activity.latency_p50_ms),
+                            fmt_ms(activity.latency_p95_ms)
+                        ),
+                        latency_sub,
+                        None,
                     ));
-                if let Some(rate) = activity.cache_rate {
-                    stats_rows = stats_rows.child(Self::row(
-                        "Taux de cache (réponses)",
-                        format!("{:.0} %", rate * 100.0),
-                    ));
-                }
-                if let Some(cache) = activity.prompt_cache.rate() {
-                    stats_rows = stats_rows.child(Self::row(
-                        "Cache de prompts réutilisé",
-                        format!("{:.0} %", cache * 100.0),
-                    ));
-                }
-                if let Some(p50) = activity.latency_p50_ms {
-                    stats_rows =
-                        stats_rows.child(Self::row("Latence p50", format!("{:.0} ms", p50)));
-                }
-                if let Some(p95) = activity.latency_p95_ms {
-                    stats_rows =
-                        stats_rows.child(Self::row("Latence p95", format!("{:.0} ms", p95)));
-                }
                 content = content.child(
                     Self::card()
-                        .child(Self::section_title("Synthèse"))
-                        .child(stats_rows),
+                        .child(Self::section_title("Aujourd'hui en un coup d'œil"))
+                        .child(kpis),
                 );
-                let mut rows = div().flex().flex_col().gap_1();
-                for model in &activity.per_model {
-                    rows = rows.child(Self::row(
-                        &format!("{} · {} req.", model.model, model.requests),
-                        format!("${:.2}", model.spend),
-                    ));
+                // « Cache de prompts · Aujourd'hui » (`PromptCacheCard`).
+                let cache = &activity.prompt_cache;
+                let cache_rate = cache.rate();
+                let cache_frac = cache_rate.unwrap_or(0.0) as f32;
+                let mut cache_card = Self::card()
+                    .child(Self::section_title("Cache de prompts · Aujourd'hui"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0x9a9aad))
+                            .child(prompt_cache_message(cache)),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(fmt_tokens(cache.cached_tokens)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(0x9a9aad))
+                                            .child("Tokens réutilisés"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(prompt_cache_rate(cache)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(0x9a9aad))
+                                            .child("Part réutilisée"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.0))
+                            .bg(rgb(0x2a2a35))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h(px(8.0))
+                                    .w(relative(cache_frac))
+                                    .bg(rgb(0xb49cff))
+                                    .rounded_full(),
+                            ),
+                    )
+                    .child(div().text_sm().text_color(rgb(0x9a9aad)).child(format!(
+                        "Données disponibles pour {} requêtes sur {}.",
+                        cache.eligible_requests, cache.reported_requests
+                    )));
+                let cache_models = sorted_prompt_cache_models(&activity.per_model);
+                if !cache_models.is_empty() {
+                    let mut rows = div().flex().flex_col();
+                    rows = rows.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(rgb(0x9a9aad))
+                            .child(Self::table_cell("Modèle", None, None))
+                            .child(Self::table_cell("Réutilisés", Some(80.0), None))
+                            .child(Self::table_cell("Part", Some(48.0), None))
+                            .child(Self::table_cell("Requêtes renseignées", Some(64.0), None)),
+                    );
+                    for (i, model) in cache_models.iter().enumerate() {
+                        if i > 0 {
+                            rows = rows.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff14)));
+                        }
+                        rows = rows.child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(Self::table_cell(&model.model, None, None))
+                                .child(Self::table_cell(
+                                    &fmt_tokens(model.prompt_cache.cached_tokens),
+                                    Some(80.0),
+                                    None,
+                                ))
+                                .child(Self::table_cell(
+                                    &prompt_cache_rate(&model.prompt_cache),
+                                    Some(48.0),
+                                    None,
+                                ))
+                                .child(Self::table_cell(
+                                    &model.prompt_cache.eligible_requests.to_string(),
+                                    Some(64.0),
+                                    None,
+                                )),
+                        );
+                    }
+                    cache_card = cache_card.child(rows);
+                }
+                cache_card = cache_card.child(div().text_sm().text_color(rgb(0x9a9aad)).child(
+                    "Seuls les modèles qui prennent en charge le cache de prompts \
+                             sont comptés ; les requêtes sans données de cache sont exclues.",
+                ));
+                content = content.child(cache_card);
+                // « Par modèle » : tableau, pas des lignes simples.
+                let mut model_rows = div().flex().flex_col();
+                model_rows = model_rows.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(rgb(0x9a9aad))
+                        .child(Self::table_cell("Modèle", None, None))
+                        .child(Self::table_cell("req", Some(44.0), None))
+                        .child(Self::table_cell("$/req", Some(64.0), None))
+                        .child(Self::table_cell("p50", Some(56.0), None))
+                        .child(Self::table_cell("p95", Some(56.0), None))
+                        .child(Self::table_cell("err", Some(32.0), None)),
+                );
+                for (i, model) in activity.per_model.iter().enumerate() {
+                    if i > 0 {
+                        model_rows =
+                            model_rows.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff14)));
+                    }
+                    model_rows = model_rows.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(Self::table_cell(&model.model, None, None))
+                            .child(Self::table_cell(
+                                &model.requests.to_string(),
+                                Some(44.0),
+                                None,
+                            ))
+                            .child(Self::table_cell(
+                                &fmt_cost(model.avg_cost),
+                                Some(64.0),
+                                None,
+                            ))
+                            .child(Self::table_cell(
+                                &fmt_ms(model.latency_p50_ms),
+                                Some(56.0),
+                                None,
+                            ))
+                            .child(Self::table_cell(
+                                &fmt_ms(model.latency_p95_ms),
+                                Some(56.0),
+                                None,
+                            ))
+                            .child(Self::table_cell(
+                                &model.errors.to_string(),
+                                Some(32.0),
+                                if model.errors > 0 {
+                                    Some(0xff6961)
+                                } else {
+                                    None
+                                },
+                            )),
+                    );
                 }
                 content = content.child(
                     Self::card()
                         .child(Self::section_title("Par modèle"))
-                        .child(rows),
+                        .child(model_rows),
                 );
-                let mut hourly = div().flex().flex_col().gap_1();
-                for (hour, bucket) in activity.hourly.iter().enumerate() {
-                    if bucket.requests > 0 {
-                        hourly = hourly.child(Self::row(
-                            &format!("{:02}h", hour),
-                            format!("{} req. · ${:.2}", bucket.requests, bucket.spend),
-                        ));
-                    }
+                // « Rythme horaire (requêtes) » : histogramme `Columns`
+                // compact (24 barres). Le survol de l'original (détail au
+                // passage de la souris) n'est pas porté : les barres, oui.
+                let max_hourly = activity
+                    .hourly
+                    .iter()
+                    .map(|b| b.requests)
+                    .max()
+                    .unwrap_or(0) as f64;
+                let mut cols = div().flex().items_end().gap_1().h(px(90.0)).w_full();
+                for (i, bucket) in activity.hourly.iter().enumerate() {
+                    let height = column_height_pct(bucket.requests as f64, max_hourly);
+                    cols = cols.child(
+                        div()
+                            .flex_1()
+                            .h(relative(height as f32))
+                            .bg(rgb(if i + 1 == activity.hourly.len() {
+                                COLUMN_TODAY_COLOR
+                            } else {
+                                COLUMN_COLOR
+                            }))
+                            .rounded_tl(px(3.0))
+                            .rounded_tr(px(3.0)),
+                    );
+                }
+                let mut labels = div().flex().text_sm().text_color(rgb(0x9a9aad));
+                for hour in [0, 6, 12, 18] {
+                    labels = labels.child(div().w(relative(0.25)).child(format!("{hour}h")));
                 }
                 content = content.child(
                     Self::card()
-                        .child(Self::section_title("Activité horaire"))
-                        .child(hourly),
+                        .child(Self::section_title("Rythme horaire (requêtes)"))
+                        .child(cols)
+                        .child(labels)
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0x9a9aad))
+                                .child("Heure locale."),
+                        ),
                 );
+                // « Requête la plus chère », si elle existe.
+                if let Some(top) = &activity.top_request {
+                    content = content.child(
+                        Self::card()
+                            .child(Self::section_title("Requête la plus chère"))
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(fmt_cost(top.spend)),
+                            )
+                            .child(div().text_sm().text_color(rgb(0x9a9aad)).child(format!(
+                                "{} · {} tokens · à {}",
+                                top.model,
+                                fmt_tokens(top.total_tokens),
+                                top.time
+                            ))),
+                    );
+                }
             }
         }
         content.into_any_element()
+    }
+
+    /// Champ du formulaire : libellé groupé avec son champ (le libellé
+    /// ne flotte plus entre deux champs).
+    fn settings_field(label: &str, input: Input, disabled: bool) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().child(label.to_string()))
+            .child(if disabled {
+                input.disabled(true)
+            } else {
+                input
+            })
+    }
+
+    /// Ligne à deux colonnes du formulaire (seuils, hausse).
+    fn two_col(left: impl IntoElement, right: impl IntoElement) -> impl IntoElement {
+        div()
+            .flex()
+            .gap_2()
+            .child(div().flex_1().child(left))
+            .child(div().flex_1().child(right))
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1006,16 +1875,14 @@ impl EmberView {
             .lock()
             .expect("message empoisonné")
             .clone();
-        // Chaque libellé est groupé avec son champ : le libellé ne flotte
-        // plus entre deux champs.
-        let field = |label: &str, input: Input| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().child(label.to_string()))
-                .child(input)
+        let key_hint = match view.key_source {
+            KeySource::Keychain => {
+                "Clé enregistrée dans le Trousseau macOS. Laissez vide pour la conserver."
+            }
+            KeySource::Missing => "Aucune clé enregistrée : saisissez-la ci-dessus.",
         };
+        let notif_enabled = self.notif_enabled;
+        let increase_enabled = self.increase_enabled;
         div()
             .flex()
             .flex_col()
@@ -1023,36 +1890,90 @@ impl EmberView {
             .child(Self::section_title("Paramètres"))
             .child(
                 Self::card()
-                    .child(field("Endpoint LiteLLM", Input::new(&self.base_url_input)))
-                    .child(field(
-                        "Clé API (vide = conserver la clé actuelle)",
+                    .child(Self::settings_field(
+                        "Endpoint LiteLLM",
+                        Input::new(&self.base_url_input),
+                        false,
+                    ))
+                    .child(Self::settings_field(
+                        "Clé API LiteLLM",
                         Input::new(&self.api_key_input),
+                        false,
                     ))
-                    .child(field(
-                        "Intervalle de rafraîchissement (secondes, 5–3600)",
+                    .child(div().text_sm().text_color(rgb(0x9a9aad)).child(key_hint))
+                    .child(Self::settings_field(
+                        "Rafraîchissement (secondes, 5–3600)",
                         Input::new(&self.refresh_input),
-                    ))
-                    .child(field(
-                        "Seuil de notification « information » (%)",
-                        Input::new(&self.notify_info_input),
-                    ))
-                    .child(field(
-                        "Seuil de notification « critique » (%)",
-                        Input::new(&self.notify_critical_input),
+                        false,
                     )),
             )
             .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0x9a9aad))
-                    .child(format!(
-                        "Clé API : {} · Notifications macOS et mises à jour intégrées : non portées dans cette version GPUI (les seuils sont enregistrés). Agents locaux : non portés.",
-                        match view.key_source {
-                            shared::KeySource::Keychain => "enregistrée dans le Trousseau",
-                            shared::KeySource::Missing => "absente",
-                        }
+                Self::card()
+                    .child(Self::section_title("Notifications"))
+                    .child(self.check_row(
+                        "notif-enabled",
+                        "Prévenir quand le budget atteint un seuil",
+                        notif_enabled,
+                        cx,
+                        |this, cx| {
+                            this.notif_enabled = !this.notif_enabled;
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::two_col(
+                        Self::settings_field(
+                            "Information (% consommé)",
+                            Input::new(&self.notify_info_input),
+                            !notif_enabled,
+                        ),
+                        Self::settings_field(
+                            "Critique (% consommé)",
+                            Input::new(&self.notify_critical_input),
+                            !notif_enabled,
+                        ),
+                    ))
+                    .child(div().text_sm().text_color(rgb(0x9a9aad)).child(
+                        "Par défaut : 💸 à 50 % et ⚠️ à 75 % du budget. \
+                                 Une seule notification par seuil et par période.",
                     )),
             )
+            .child(
+                Self::card()
+                    .child(Self::section_title("Hausse inhabituelle des dépenses"))
+                    .child(self.check_row(
+                        "increase-enabled",
+                        "Prévenir en cas de hausse inhabituelle des dépenses",
+                        increase_enabled,
+                        cx,
+                        |this, cx| {
+                            this.increase_enabled = !this.increase_enabled;
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::two_col(
+                        Self::settings_field(
+                            "Hausse minimum (%)",
+                            Input::new(&self.increase_percent_input),
+                            !increase_enabled,
+                        ),
+                        Self::settings_field(
+                            "Surcoût minimum ($)",
+                            Input::new(&self.increase_min_input),
+                            !increase_enabled,
+                        ),
+                    ))
+                    .child(div().text_sm().text_color(rgb(0x9a9aad)).child(
+                        "Compare les dépenses des 7 derniers jours à la moyenne \
+                                 des 14 jours précédents. Il faut au moins 21 jours \
+                                 d'historique pour que l'alerte se déclenche.",
+                    )),
+            )
+            .child(div().text_sm().text_color(rgb(0x9a9aad)).child(
+                "Notifications macOS et mises à jour intégrées : non portées \
+                         dans cette version GPUI (les seuils sont enregistrés mais \
+                         n'envoient rien pour l'instant — il n'y a donc pas de bouton \
+                         « Envoyer une notification de test »). Agents locaux : non portés.",
+            ))
             .child(
                 div()
                     .flex()
@@ -1061,14 +1982,26 @@ impl EmberView {
                         Button::new("save-settings")
                             .primary()
                             .label("Enregistrer")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
+                            ),
                     )
-                    .child(self.dark_button("clear-key", "Supprimer la clé", cx, |this, cx| {
-                        this.clear_key(cx)
-                    }))
-                    .child(self.dark_button("close-settings", "Retour", cx, |this, cx| {
-                        this.set_tab(Tab::Usage, cx)
-                    })),
+                    .child(
+                        self.dark_button("reset-settings", "Annuler", cx, |this, window, cx| {
+                            this.reset_settings(window, cx)
+                        }),
+                    )
+                    .child(match view.key_source {
+                        KeySource::Keychain => self
+                            .dark_button("clear-key", "Supprimer la clé", cx, |this, _, cx| {
+                                this.clear_key(cx)
+                            })
+                            .into_any_element(),
+                        KeySource::Missing => {
+                            Self::dark_button_disabled("clear-key", "Supprimer la clé")
+                                .into_any_element()
+                        }
+                    }),
             )
             .child(
                 settings_msg
@@ -1189,7 +2122,7 @@ impl Render for EmberView {
                                 "refresh",
                                 if refreshing { "…" } else { "Rafraîchir" },
                                 cx,
-                                |this, cx| this.refresh_now(cx),
+                                |this, _, cx| this.refresh_now(cx),
                             ))
                             .child(
                                 div().text_sm().text_color(rgb(0x9a9aad)).child(

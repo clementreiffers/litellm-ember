@@ -168,6 +168,29 @@ fn write_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
     }
 }
 
+/// Même validation métier que le formulaire Tauri (`ui/src/settings.rs`,
+/// `parse_increase_settings`) : pourcentages entiers, montants, puis
+/// `validate()` du backend partagé.
+pub fn parse_increase_settings(
+    enabled: bool,
+    percent: &str,
+    min_usd: &str,
+) -> Result<shared::SpendIncreaseSettings, &'static str> {
+    let settings = shared::SpendIncreaseSettings {
+        enabled,
+        percent: percent
+            .trim()
+            .parse()
+            .map_err(|_| "La hausse doit être un pourcentage entier")?,
+        min_usd: min_usd
+            .trim()
+            .parse()
+            .map_err(|_| "Le surcoût minimum doit être un montant en dollars")?,
+    };
+    settings.validate()?;
+    Ok(settings)
+}
+
 pub fn validate_url(value: &str) -> Result<String, String> {
     let value = value.trim().trim_end_matches('/');
     if value.is_empty() {
@@ -428,6 +451,25 @@ mod tests {
         let reloaded = store_in(&dir);
         assert_eq!(reloaded.get().base_url, "https://llm.example.com");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn increase_form_parses_and_validates_values_before_saving() {
+        assert_eq!(
+            parse_increase_settings(true, " 50 ", "3.00").unwrap(),
+            shared::SpendIncreaseSettings::default()
+        );
+        for (percent, minimum) in [
+            ("", "3"),
+            ("1.5", "3"),
+            ("0", "3"),
+            ("50", "NaN"),
+            ("50", "0"),
+            ("50", "abc"),
+        ] {
+            assert!(parse_increase_settings(true, percent, minimum).is_err());
+        }
+        assert!(!parse_increase_settings(false, "50", "3").unwrap().enabled);
     }
 
     #[test]
