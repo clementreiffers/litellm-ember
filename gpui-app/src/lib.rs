@@ -1,5 +1,6 @@
 pub mod app;
 pub mod budget;
+pub mod history;
 pub mod litellm;
 pub mod panel;
 pub mod settings;

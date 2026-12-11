@@ -7,6 +7,14 @@
 //! non plus ; les seuils sont enregistrés mais n'envoient rien pour
 //! l'instant.
 //!
+//! Visualisations portées de l'app Tauri (`ui/src/`) : jauge de budget dans
+//! l'en-tête (voir `render()`), barres de dépenses par modèle et
+//! répartition prompt / completion dans Consommation (`chart.rs`), calendrier
+//! façon GitHub des 30 derniers jours, comparaison aujourd'hui / hier et
+//! colonnes d'évolution dans Historique (`history.rs`, `details.rs`).
+//! Le donut SVG des tokens par modèle n'est pas reproduit (pas de SVG dans
+//! gpui-kit) : les mêmes données sont montrées en barres.
+//!
 //! La vue est un simple rendu de `SharedState` : la fenêtre peut être
 //! fermée et rouverte par la bascule du tray sans perdre l'état.
 
@@ -19,6 +27,11 @@ use shared::SettingsInput;
 
 use crate::{
     budget::{budget_color, fmt_tokens},
+    history::{
+        calendar_cells, calendar_total, cell_color, column_height_pct, day_label,
+        today_vs_yesterday, weekday_offset, BAR_COLORS, COLUMN_COLOR, COLUMN_TODAY_COLOR,
+        COMPLETION_COLOR, PROMPT_COLOR,
+    },
     state::{SharedState, Tab},
 };
 
@@ -304,6 +317,35 @@ impl EmberView {
         button.on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
     }
 
+    /// Barre horizontale de dépense par modèle, comme `Bars` dans
+    /// `ui/src/chart.rs` : largeur relative au modèle le plus dépensier.
+    fn spend_bar(name: &str, value: f64, max: f64, color: u32) -> impl IntoElement {
+        let pct = if max > 0.0 {
+            (value / max * 100.0).max(if value > 0.0 { 1.5 } else { 0.0 })
+        } else {
+            0.0
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Self::row(name, format!("${:.2}", value)))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(8.0))
+                    .bg(rgb(0x2a2a35))
+                    .rounded_full()
+                    .child(
+                        div()
+                            .h(px(8.0))
+                            .w(px((428.0 * pct / 100.0) as f32))
+                            .bg(rgb(color))
+                            .rounded_full(),
+                    ),
+            )
+    }
+
     fn render_usage(&self, cx: &mut Context<Self>) -> AnyElement {
         let stats = self.shared.stats_snapshot();
         let refreshing = *self
@@ -313,11 +355,14 @@ impl EmberView {
             .expect("refreshing empoisonné");
         let mut rows = div().flex().flex_col().gap_1();
         if stats.today.is_empty() {
-            rows = rows.child(
-                div()
-                    .text_color(rgb(0x9a9aad))
-                    .child("Aucune consommation aujourd’hui (ou données non chargées)."),
-            );
+            // Données chargées mais journée vide = vraiment $0 aujourd'hui ;
+            // jamais chargées = configuration ou réseau à vérifier.
+            let message = if stats.updated_at.is_some() {
+                "Aucune consommation aujourd’hui."
+            } else {
+                "Données non chargées — vérifiez l’endpoint et la clé API dans Paramètres."
+            };
+            rows = rows.child(div().text_color(rgb(0x9a9aad)).child(message));
         }
         for model in &stats.today {
             rows = rows.child(Self::row(
@@ -331,9 +376,64 @@ impl EmberView {
                 format!("${:.2}", model.spend),
             ));
         }
-        let mut totals = div().flex().flex_col().gap_1();
-        for model in stats.models_total.iter().filter(|m| m.spend > 0.0) {
-            totals = totals.child(Self::row(&model.model, format!("${:.2}", model.spend)));
+        // Répartition prompt / completion du jour (`TokenSplit`).
+        let prompt: u64 = stats.today.iter().map(|m| m.prompt_tokens).sum();
+        let completion: u64 = stats.today.iter().map(|m| m.completion_tokens).sum();
+        let total_tokens = (prompt + completion).max(1) as f64;
+        let prompt_pct = prompt as f64 / total_tokens * 100.0;
+        let split = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .h(px(8.0))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(8.0))
+                            .w(px((428.0 * prompt_pct / 100.0) as f32))
+                            .bg(rgb(PROMPT_COLOR)),
+                    )
+                    .child(
+                        div()
+                            .h(px(8.0))
+                            .w(px((428.0 * (100.0 - prompt_pct) / 100.0) as f32))
+                            .bg(rgb(COMPLETION_COLOR)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .text_sm()
+                    .text_color(rgb(0x9a9aad))
+                    .child(format!(
+                        "Entrée {} · sortie {}",
+                        fmt_tokens(prompt),
+                        fmt_tokens(completion)
+                    ))
+                    .child(format!("{} tokens", fmt_tokens(prompt + completion))),
+            );
+        // Barres de dépenses par modèle sur la période, triées par montant.
+        let mut totals: Vec<_> = stats
+            .models_total
+            .iter()
+            .filter(|m| m.spend > 0.0)
+            .collect();
+        totals.sort_by(|a, b| b.spend.total_cmp(&a.spend));
+        let max_total = totals.first().map(|m| m.spend).unwrap_or(0.0);
+        let mut bars = div().flex().flex_col().gap_2();
+        for (i, model) in totals.iter().enumerate() {
+            bars = bars.child(Self::spend_bar(
+                &model.model,
+                model.spend,
+                max_total,
+                BAR_COLORS[i % BAR_COLORS.len()],
+            ));
         }
         div()
             .flex()
@@ -345,7 +445,8 @@ impl EmberView {
                     .flex_col()
                     .gap_1()
                     .child(div().text_lg().child("Aujourd’hui"))
-                    .child(rows),
+                    .child(rows)
+                    .child(split),
             )
             .child(
                 div()
@@ -353,7 +454,7 @@ impl EmberView {
                     .flex_col()
                     .gap_1()
                     .child(div().text_lg().child("Coût de la période par modèle"))
-                    .child(totals)
+                    .child(bars)
                     .child(div().text_color(rgb(0x9a9aad)).text_sm().child(
                         "Les modèles sans prix dans LiteLLM apparaissent à $0 et sont masqués.",
                     )),
@@ -372,7 +473,8 @@ impl EmberView {
             .into_any_element()
     }
 
-    fn render_history(&self) -> AnyElement {
+    fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
+        let stats = self.shared.stats_snapshot();
         let history = self
             .shared
             .history
@@ -397,6 +499,12 @@ impl EmberView {
             .lock()
             .expect("erreur empoisonnée")
             .clone();
+        let selected = self
+            .shared
+            .selected_day
+            .lock()
+            .expect("jour empoisonné")
+            .clone();
         let mut content = div().flex().flex_col().gap_3();
         if let Some(error) = history_error {
             content = content.child(div().text_color(rgb(0xff6b6b)).child(error));
@@ -406,26 +514,251 @@ impl EmberView {
                 content = content.child(div().child("Chargement de l’historique…"));
             }
             Some(days) => {
-                let mut rows = div().flex().flex_col().gap_1();
-                for day in days.iter().rev() {
-                    let spend = day.spend.unwrap_or(0.0);
-                    rows = rows.child(Self::row(&day.date, format!("${:.2}", spend)));
+                let max = days.iter().filter_map(|d| d.spend).fold(0.0, f64::max);
+                let total = calendar_total(&days);
+                let offset = days.first().map(|d| weekday_offset(&d.date)).unwrap_or(0);
+                let layout = calendar_cells(days.len(), offset);
+                let today_date = days.last().map(|d| d.date.clone());
+                // Calendrier façon GitHub (`HistoryCalendar` dans
+                // `ui/src/history.rs`) : 7 lignes (Lun..Dim), une colonne
+                // par semaine, cases colorées selon la dépense.
+                let weekdays = ["Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim"];
+                let mut grid = div().flex().flex_col().gap_1();
+                for (weekday, label) in weekdays.iter().enumerate() {
+                    let mut row = div().flex().gap_1().items_center();
+                    row = row.child(
+                        div()
+                            .w(px(28.0))
+                            .text_sm()
+                            .text_color(rgb(0x9a9aad))
+                            .child(*label),
+                    );
+                    let mut col = weekday;
+                    while col < layout.len() {
+                        match layout[col] {
+                            Some(idx) => {
+                                let day = &days[idx];
+                                let is_today = Some(&day.date) == today_date.as_ref();
+                                let is_selected = selected.as_deref() == Some(day.date.as_str());
+                                let date = day.date.clone();
+                                let mut cell = div()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(cell_color(day.spend, max)));
+                                if is_today {
+                                    cell = cell.border_2().border_color(rgb(0xf5f5f7));
+                                } else if is_selected {
+                                    cell = cell.border_2().border_color(rgb(0xaeaeb2));
+                                }
+                                let cell = cell.id(format!("history-day-{}", day.date)).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        *this
+                                            .shared
+                                            .selected_day
+                                            .lock()
+                                            .expect("jour empoisonné") = Some(date.clone());
+                                        cx.notify();
+                                    }),
+                                );
+                                row = row.child(cell);
+                            }
+                            None => {
+                                row = row.child(div().w(px(28.0)).h(px(28.0)));
+                            }
+                        }
+                        col += 7;
+                    }
+                    grid = grid.child(row);
                 }
-                content = content.child(rows);
+                let detail_day = selected
+                    .as_ref()
+                    .and_then(|date| days.iter().find(|d| &d.date == date))
+                    .or_else(|| days.last());
+                let detail = detail_day
+                    .map(|d| day_label(&d.date, d.spend, Some(&d.date) == today_date.as_ref()))
+                    .unwrap_or_default();
+                let mut legend = div().flex().gap_1().items_center().text_sm().child("Moins");
+                for level in 0..5u8 {
+                    legend = legend.child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(crate::history::LEVEL_COLORS[level as usize])),
+                    );
+                }
+                legend = legend
+                    .child("Plus")
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(crate::history::UNKNOWN_COLOR)),
+                    )
+                    .child("Inconnu");
+                content = content
+                    .child(div().text_lg().child("Dépenses sur 30 jours"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0x9a9aad))
+                            .child("Jours UTC · cliquez sur une case pour le détail."),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("≈ ${:.2} · {} jours", total, days.len())),
+                    )
+                    .child(grid)
+                    .child(legend)
+                    .child(div().text_sm().child(detail));
             }
         }
         if let Some(week) = week {
-            let mut rows = div().flex().flex_col().gap_1();
-            for day in &week.days {
-                rows = rows.child(Self::row(&day.date, format!("${:.2}", day.spend)));
+            let max_week = week.days.iter().map(|d| d.spend).fold(0.0, f64::max);
+            let (today, yesterday, delta) = today_vs_yesterday(&week.days);
+            // Projection de fin de période (`WeekTab`).
+            let projection =
+                match week.projection {
+                    Some(p) => {
+                        let pct = stats.max_budget.filter(|b| *b > 0.0).map(|b| p / b * 100.0);
+                        let caption = match pct {
+                            Some(pct) => format!("au rythme actuel, soit {pct:.0} % du budget"),
+                            None => "au rythme actuel".to_string(),
+                        };
+                        let [r, g, b] = pct.map(budget_color).unwrap_or([0xf2, 0xf2, 0xf5]);
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_lg().child("Projection de fin de période"))
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(((r as u32) << 16)
+                                        | ((g as u32) << 8)
+                                        | (b as u32)))
+                                    .child(format!("${p:.2}")),
+                            )
+                            .child(div().text_sm().text_color(rgb(0x9a9aad)).child(caption))
+                    }
+                    None => div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_lg().child("Projection de fin de période"))
+                        .child(div().text_sm().text_color(rgb(0x9a9aad)).child(
+                            "Pas assez de recul pour projeter (moins de 6 h dans la période).",
+                        )),
+                };
+            // Aujourd'hui vs hier.
+            let delta_view = match delta {
+                Some(d) if d > 0.0 => div()
+                    .text_color(rgb(0xff6b6b))
+                    .child(format!("▲ {:.0} %", d.abs())),
+                Some(d) => div()
+                    .text_color(rgb(0x30d158))
+                    .child(format!("▼ {:.0} %", d.abs())),
+                None => div(),
+            };
+            let compare = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_lg().child("Aujourd’hui vs hier"))
+                .child(
+                    div()
+                        .flex()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_sm().text_color(rgb(0x9a9aad)).child("Hier"))
+                                .child(
+                                    div().text_2xl().font_weight(FontWeight::BOLD).child(
+                                        yesterday
+                                            .map(|y| format!("${y:.2}"))
+                                            .unwrap_or_else(|| "—".to_string()),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(0x9a9aad))
+                                        .child("Aujourd’hui"),
+                                )
+                                .child(
+                                    div()
+                                        .text_2xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(format!("${today:.2}")),
+                                ),
+                        )
+                        .child(delta_view),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x9a9aad))
+                        .child("Jours en UTC."),
+                );
+            // Évolution sur la période (`Columns`).
+            let mut cols = div().flex().items_end().gap_1().h(px(80.0)).w_full();
+            for (i, d) in week.days.iter().enumerate() {
+                let height = column_height_pct(d.spend, max_week);
+                let is_today = i + 1 == week.days.len();
+                cols = cols.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .h_full()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px((80.0 * height / 100.0) as f32))
+                                .bg(rgb(if is_today {
+                                    COLUMN_TODAY_COLOR
+                                } else {
+                                    COLUMN_COLOR
+                                }))
+                                .rounded(px(2.0)),
+                        ),
+                );
             }
+            let mut labels = div().flex().gap_1().w_full();
+            for d in &week.days {
+                labels = labels.child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_center()
+                        .text_color(rgb(0x9a9aad))
+                        .child(d.date.get(8..10).unwrap_or("").to_string()),
+                );
+            }
+            let columns = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_lg().child("Évolution sur la période"))
+                .child(cols)
+                .child(labels);
             content = content
                 .child(div().text_lg().child("Semaine (période en cours)"))
-                .child(rows);
-            if let Some(projection) = week.projection {
-                content = content
-                    .child(div().child(format!("Projection fin de période : ${:.2}", projection)));
-            }
+                .child(projection)
+                .child(compare)
+                .child(columns);
         }
         if let Some(error) = week_error {
             content = content.child(div().text_color(rgb(0xff6b6b)).child(error));
@@ -717,7 +1050,7 @@ impl Render for EmberView {
             )
             .child(match tab {
                 Tab::Usage => self.render_usage(cx),
-                Tab::History => self.render_history(),
+                Tab::History => self.render_history(cx),
                 Tab::Activity => self.render_activity(),
                 Tab::Settings => self.render_settings(cx),
             })

@@ -39,9 +39,18 @@ le panneau s'ouvre comme une fenêtre normale et le tray est désactivé
   (multi-écran, Retina, origines négatives — logique portée de `panel.rs`,
   tests inclus).
 - **Onglet Consommation** : dépenses du jour par modèle (tokens in/out),
-  coût de la période par modèle, jauge budget (limite, date de reset).
-- **Onglet Historique** : coûts des 30 derniers jours + semaine en cours et
-  projection de fin de période.
+  répartition prompt / completion, barres de dépenses par modèle sur la
+  période, jauge budget (limite, date de reset).
+- **Onglet Historique** : calendrier façon GitHub des 30 derniers jours
+  (cases colorées selon la dépense, légende, total, détail du jour cliqué),
+  semaine en cours (projection de fin de période, aujourd'hui vs hier,
+  colonnes d'évolution).
+- **Titre `⚠︎` quand l'app n'est pas configurée** : sans endpoint (ou sans
+  client), l'erreur « Renseignez l’endpoint LiteLLM et la clé API dans les
+  paramètres. » est posée dès le démarrage (`SharedState::mark_unconfigured`)
+  : le titre affiche `⚠︎ LiteLLM` au lieu d'un `$0.00` ambigu, et le panneau
+  montre le même message en rouge. Un vrai `$0.00` après un fetch réussi
+  s'affiche « Aucune consommation aujourd’hui. » dans l'onglet Consommation.
 - **Onglet Activité** : requêtes, erreurs, cache (réponses et prompts),
   latences p50/p95, activité horaire, détail par modèle.
 - **Paramètres** : endpoint, clé API, intervalle de rafraîchissement,
@@ -89,6 +98,37 @@ Ce panic n'est pas reproductible ni testable sous Linux (pas de
 `main()` et documenté ici et dans `tray.rs`. Un test GPUI du repli sans
 tray (`#[gpui_kit::test]`) a été tenté puis retiré : l'expansion de la
 macro fait déborder la pile de rustc dans ce binaire.
+
+### Clic gauche = panneau, clic droit = menu (pas l'inverse)
+
+`tray-icon` affiche le menu au clic gauche par défaut
+(`menu_on_left_click: true`, `TrayIconAttributes`, `tray-icon` 0.21,
+`src/lib.rs`). Sur macOS, le clic gauche déclenche alors
+`NSStatusItem.button.performClick` qui ouvre le menu de façon modale
+(`on_tray_click`, `src/platform_impl/macos/mod.rs`) : l'événement
+`TrayIconEvent::Click` gauche (bouton relevé) que le cycle menubar attend
+pour basculer le panneau n'arrive jamais, donc le panneau ne s'ouvre pas
+— seul le menu Rafraîchir / Quitter apparaît. L'app Tauri d'origine
+mettait déjà `show_menu_on_left_click(false)` (`src-tauri/src/tray.rs`) ;
+la version GPUI reprend ce réglage via
+`TrayIconBuilder::with_menu_on_left_click(false)` dans `tray.rs` :
+clic gauche = bascule du panneau, clic droit = menu. Ce n'est pas
+reproductible sous Linux (le menu ne s'y affiche pas au clic gauche de
+la même façon) : l'ordre des clics est garanti par ce réglage et
+documenté ici et dans `tray.rs`.
+
+### Placement du panneau : première ouverture sur Retina
+
+`bounds_under_tray` convertit le rectangle du tray (pixels physiques)
+en points logiques avec le dernier facteur d'échelle observé
+(`SharedState::last_scale`, mis à jour à chaque rendu du panneau).
+À la toute première ouverture, aucune fenêtre n'a encore été rendue :
+le facteur vaut 1.0 par défaut, donc sur un écran Retina le panneau
+peut s'ouvrir centré sur l'écran plutôt que sous l'icône ; dès la
+deuxième ouverture, le facteur réel est connu et le panneau se place
+sous l'icône. Les bornes d'écran GPUI sont en points logiques sur macOS
+(`CGDisplayBounds` dans `gpui-pre-macos`, `src/display.rs`), donc la
+conversion est correcte une fois le facteur connu.
 
 ## Ce qui n'est pas encore porté
 
