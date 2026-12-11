@@ -21,12 +21,22 @@ pub enum Tab {
     Settings,
 }
 
+/// Erreur affichée quand aucun client LiteLLM n'est configuré (endpoint
+/// vide, ou création du client impossible) : elle fait afficher `⚠︎ LiteLLM`
+/// dans la barre des menus au lieu d'un `$0.00` ambigu — même message que
+/// `EmberView::refresh_now()` quand on clique Rafraîchir sans client.
+pub const UNCONFIGURED_ERROR: &str =
+    "Renseignez l’endpoint LiteLLM et la clé API dans les paramètres.";
+
 pub struct SharedState {
     pub store: Arc<SettingsStore>,
     pub client: Mutex<Option<Arc<Client>>>,
     pub stats: Mutex<Stats>,
     pub refreshing: Mutex<bool>,
     pub tab: Mutex<Tab>,
+    /// Jour sélectionné dans le calendrier d'historique (YYYY-MM-DD).
+    /// `None` = le jour le plus récent (aujourd'hui) est détaillé.
+    pub selected_day: Mutex<Option<String>>,
     pub week: Mutex<Option<WeekDetails>>,
     pub week_error: Mutex<Option<String>>,
     pub history: Mutex<Option<Vec<HistoryDay>>>,
@@ -43,12 +53,13 @@ pub struct SharedState {
 impl SharedState {
     pub fn new(store: Arc<SettingsStore>) -> Arc<Self> {
         let client = make_client(&store);
-        Arc::new(Self {
+        let state = Arc::new(Self {
             store,
             client: Mutex::new(client),
             stats: Mutex::new(Stats::default()),
             refreshing: Mutex::new(false),
             tab: Mutex::new(Tab::Usage),
+            selected_day: Mutex::new(None),
             week: Mutex::new(None),
             week_error: Mutex::new(None),
             history: Mutex::new(None),
@@ -58,7 +69,26 @@ impl SharedState {
             settings_msg: Mutex::new(None),
             last_poll: Mutex::new(Instant::now() - std::time::Duration::from_secs(3600)),
             last_scale: Mutex::new(1.0),
-        })
+        });
+        // Sans client, aucun rafraîchissement ne partira jamais : signaler
+        // l'absence de configuration dès le démarrage, sinon le titre reste
+        // indéfiniment à `$0.00` sans ⚠︎ et on ne peut pas savoir si l'app
+        // fonctionne.
+        state.mark_unconfigured();
+        state
+    }
+
+    /// Si aucun client n'est configuré, met l'erreur explicite dans les
+    /// stats (titre `⚠︎ LiteLLM`, bandeau rouge dans le panneau). Ne fait
+    /// rien quand un client existe : un succès de fetch efface l'erreur.
+    pub fn mark_unconfigured(&self) {
+        if self.client.lock().expect("client empoisonné").is_none() {
+            *self.stats.lock().expect("stats empoisonnées") = {
+                let mut stats = self.stats_snapshot();
+                stats.error = Some(UNCONFIGURED_ERROR.to_string());
+                stats
+            };
+        }
     }
 
     pub fn refresh_secs(&self) -> u64 {
@@ -87,4 +117,46 @@ pub fn make_client(store: &SettingsStore) -> Option<Arc<Client>> {
     }
     let key = store.api_key().unwrap_or_default();
     Client::new(&settings.base_url, key).ok().map(Arc::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tray_title::title_for;
+
+    #[test]
+    fn unconfigured_at_startup_shows_a_warning_instead_of_zero_dollars() {
+        // Aucun endpoint dans les paramètres : pas de client, donc le titre
+        // doit afficher ⚠︎ dès le démarrage, pas `$0.00`.
+        let shared = SharedState::new(Arc::new(SettingsStore::load(None)));
+        assert!(shared.client.lock().expect("client").is_none());
+        assert_eq!(
+            shared.stats_snapshot().error.as_deref(),
+            Some(UNCONFIGURED_ERROR)
+        );
+        assert_eq!(title_for(&shared.stats_snapshot()), "⚠︎ LiteLLM");
+    }
+
+    #[test]
+    fn mark_unconfigured_leaves_a_configured_client_alone() {
+        let dir = std::env::temp_dir().join(format!("ember-gpui-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SettingsStore::load(Some(dir.join("settings.json")));
+        store
+            .save(shared::SettingsInput {
+                base_url: "https://llm.example.com".into(),
+                refresh_secs: 30,
+                notifications_enabled: true,
+                notify_info_percent: 50,
+                notify_critical_percent: 75,
+                ..Default::default()
+            })
+            .unwrap();
+        let shared = SharedState::new(Arc::new(store));
+        assert!(shared.client.lock().expect("client").is_some());
+        assert_eq!(shared.stats_snapshot().error, None);
+        shared.mark_unconfigured();
+        assert_eq!(shared.stats_snapshot().error, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

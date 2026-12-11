@@ -7,6 +7,10 @@
 //! l'icône + le menu contextuel ; toute l'interface du panneau reste en
 //! GPUI / gpui-kit.
 //!
+//! Clic gauche = bascule du panneau, clic droit = menu (Rafraîchir /
+//! Quitter) : voir `Tray::new()` — `tray-icon` affiche le menu au clic
+//! gauche par défaut, ce qui consommerait le clic destiné au panneau.
+//!
 //! Sur Linux, le tray est désactivé (repli documenté) : le panneau s'ouvre
 //! comme une fenêtre normale et le titre est simplement affiché dans
 //! l'en-tête.
@@ -54,8 +58,20 @@ impl Tray {
         menu.append(&MenuItem::with_id("quit", "Quitter", true, None))
             .map_err(|e| e.to_string())?;
         let icon = Icon::from_rgba(icon_rgba(), 32, 32).map_err(|e| e.to_string())?;
+        // Le menu ne s'affiche qu'au clic DROIT : `tray-icon` l'affiche au
+        // clic gauche par défaut (`menu_on_left_click: true`, `TrayIconAttributes`
+        // dans `tray-icon` 0.21, `src/lib.rs`). Sur macOS, le clic gauche
+        // déclenche alors `NSStatusItem.button.performClick` qui ouvre le
+        // menu de façon modale (`on_tray_click`, `src/platform_impl/macos/
+        // mod.rs`) : le `TrayIconEvent::Click` gauche (bouton relevé) que
+        // `poll()` attend pour basculer le panneau n'arrive jamais, et le
+        // panneau ne s'ouvre donc jamais. L'app Tauri d'origine mettait
+        // déjà `show_menu_on_left_click(false)` (`src-tauri/src/tray.rs`) :
+        // on reprend ce réglage, clic gauche = événement Toggle, clic
+        // droit = menu.
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip("Ember")
             .with_title("…")
             .with_icon(icon)

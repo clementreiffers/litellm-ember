@@ -240,6 +240,8 @@ impl PanelManager {
                         *shared.refreshing.lock().expect("refreshing empoisonné") = false;
                     })
                     .detach();
+            } else {
+                self.shared.mark_unconfigured();
             }
         }
     }
@@ -304,6 +306,9 @@ fn main() {
         }
 
         // Premier rafraîchissement immédiat, même sans fenêtre ouverte.
+        // Sans client, aucun fetch ne part : l'erreur « non configuré »
+        // est posée ici aussi (en plus de `SharedState::new`) pour que le
+        // titre passe à ⚠︎ au lieu de rester à `$0.00`.
         {
             let shared = shared.clone();
             let client = shared.client.lock().expect("client empoisonné").clone();
@@ -318,6 +323,8 @@ fn main() {
                         *shared.refreshing.lock().expect("refreshing empoisonné") = false;
                     })
                     .detach();
+            } else {
+                shared.mark_unconfigured();
             }
         }
 
