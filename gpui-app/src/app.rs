@@ -17,6 +17,17 @@
 //!
 //! La vue est un simple rendu de `SharedState` : la fenêtre peut être
 //! fermée et rouverte par la bascule du tray sans perdre l'état.
+//!
+//! Règles de mise en page (décembre 2026, retouche après la capture de
+//! Clément : montants tronqués, onglets incohérents, sections tassées) :
+//! les montants sont toujours dans une colonne fixe alignée à droite
+//! (`row`, `model_row`), les libellés se tronquent avec une ellipse, les
+//! barres utilisent des largeurs relatives (`relative`, jamais de pixels
+//! codés en dur), les sections sont des cartes (`.card` Tauri) avec un
+//! titre en petites majuscules, les onglets forment un contrôle segmenté
+//! sombre et les boutons secondaires sont sombres (`dark_button`) — le
+//! `Button` gpui-kit par défaut rend une pastille claire, incohérente
+//! avec le thème sombre. Le contenu des onglets défile verticalement.
 
 use std::sync::Arc;
 
@@ -32,6 +43,7 @@ use crate::{
         today_vs_yesterday, weekday_offset, BAR_COLORS, COLUMN_COLOR, COLUMN_TODAY_COLOR,
         COMPLETION_COLOR, PROMPT_COLOR,
     },
+    layout::{bar_fill_fraction, split_fractions},
     state::{SharedState, Tab},
 };
 
@@ -301,30 +313,139 @@ impl EmberView {
         cx.notify();
     }
 
+    /// Ligne « libellé … valeur », comme `.bar-head` / `.val` dans
+    /// `ui/style.css` : le libellé se tronque avec une ellipse quand il est
+    /// trop long, la valeur garde sa largeur et reste alignée à droite —
+    /// elle n'est jamais coupée ni collée au texte.
     fn row(label: &str, value: String) -> impl IntoElement {
         div()
             .flex()
             .justify_between()
+            .items_center()
+            .gap_2()
             .w_full()
-            .child(div().child(label.to_string()))
-            .child(div().child(value).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(div().truncate().child(label.to_string())),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .child(value)
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
     }
 
-    fn tab_button(&self, tab: Tab, label: &'static str, cx: &mut Context<Self>) -> Button {
+    /// Titre de section, comme `h2` dans `ui/style.css` : petit, en
+    /// majuscules, couleur secondaire.
+    fn section_title(label: &str) -> impl IntoElement {
+        div()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0x8e8e93))
+            .child(label.to_uppercase())
+    }
+
+    /// Carte de section, comme `.card` dans `ui/style.css` : fond clair
+    /// translucide, bordure fine, coins arrondis.
+    fn card() -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .rounded(px(16.0))
+            .bg(rgba(0xffffff12))
+            .border_1()
+            .border_color(rgba(0xffffff24))
+    }
+
+    /// Bouton secondaire sombre, comme `.actions button` dans
+    /// `ui/style.css`. (Le `Button` gpui-kit par défaut rend une pastille
+    /// claire, incohérente avec le thème sombre du panneau.)
+    fn dark_button(
+        &self,
+        id: &'static str,
+        label: &str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgba(0xffffff14))
+            .border_1()
+            .border_color(rgba(0xffffff2e))
+            .text_color(rgb(0xf5f5f7))
+            .child(label.to_string())
+            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+    }
+
+    /// Ligne de consommation d'un modèle sur la journée : nom du modèle
+    /// (tronqué) et montant aligné à droite sur la première ligne, détail
+    /// « N req. · X in / Y out » en secondaire dessous. Aucune
+    /// information n'est perdue : le nom complet reste sur sa propre
+    /// ligne, les statistiques sur la seconde.
+    fn model_row(name: &str, detail: &str, value: String) -> impl IntoElement {
+        div().flex().flex_col().child(Self::row(name, value)).child(
+            div()
+                .text_sm()
+                .text_color(rgb(0x9a9aad))
+                .truncate()
+                .child(detail.to_string()),
+        )
+    }
+
+    /// Onglet du contrôle segmenté, comme `.tabs button` dans
+    /// `ui/style.css` : fond discret quand il est inactif, fond clair et
+    /// texte blanc semi-gras quand il est actif. (Le `Button` gpui-kit
+    /// rendait l'onglet actif en simple texte et les inactifs en pastilles
+    /// claires — l'inverse de l'attendu.)
+    fn tab_button(
+        &self,
+        tab: Tab,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active = *self.shared.tab.lock().expect("onglet empoisonné") == tab;
-        let button = Button::new(label).label(label);
-        let button = if active { button.primary() } else { button };
-        button.on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
+        div()
+            .id(format!("tab-{label}"))
+            .flex_1()
+            .flex()
+            .justify_center()
+            .items_center()
+            .py(px(6.0))
+            .px(px(4.0))
+            .rounded(px(8.0))
+            .bg(if active {
+                rgba(0xffffff2e)
+            } else {
+                rgba(0x00000000)
+            })
+            .text_color(if active { rgb(0xffffff) } else { rgb(0xaeaeb2) })
+            .child(
+                div()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .child(label),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
     }
 
     /// Barre horizontale de dépense par modèle, comme `Bars` dans
-    /// `ui/src/chart.rs` : largeur relative au modèle le plus dépensier.
+    /// `ui/src/chart.rs` : largeur relative au modèle le plus dépensier,
+    /// donc relative à la piste — jamais une largeur fixe en pixels.
     fn spend_bar(name: &str, value: f64, max: f64, color: u32) -> impl IntoElement {
-        let pct = if max > 0.0 {
-            (value / max * 100.0).max(if value > 0.0 { 1.5 } else { 0.0 })
-        } else {
-            0.0
-        };
         div()
             .flex()
             .flex_col()
@@ -336,10 +457,11 @@ impl EmberView {
                     .h(px(8.0))
                     .bg(rgb(0x2a2a35))
                     .rounded_full()
+                    .overflow_hidden()
                     .child(
                         div()
                             .h(px(8.0))
-                            .w(px((428.0 * pct / 100.0) as f32))
+                            .w(relative(bar_fill_fraction(value, max)))
                             .bg(rgb(color))
                             .rounded_full(),
                     ),
@@ -353,7 +475,7 @@ impl EmberView {
             .refreshing
             .lock()
             .expect("refreshing empoisonné");
-        let mut rows = div().flex().flex_col().gap_1();
+        let mut rows = div().flex().flex_col().gap_2();
         if stats.today.is_empty() {
             // Données chargées mais journée vide = vraiment $0 aujourd'hui ;
             // jamais chargées = configuration ou réseau à vérifier.
@@ -365,10 +487,10 @@ impl EmberView {
             rows = rows.child(div().text_color(rgb(0x9a9aad)).child(message));
         }
         for model in &stats.today {
-            rows = rows.child(Self::row(
+            rows = rows.child(Self::model_row(
+                &model.model,
                 &format!(
-                    "{} · {} req. · {} in / {} out",
-                    model.model,
+                    "{} req. · {} in / {} out",
                     model.requests,
                     fmt_tokens(model.prompt_tokens),
                     fmt_tokens(model.completion_tokens)
@@ -379,8 +501,7 @@ impl EmberView {
         // Répartition prompt / completion du jour (`TokenSplit`).
         let prompt: u64 = stats.today.iter().map(|m| m.prompt_tokens).sum();
         let completion: u64 = stats.today.iter().map(|m| m.completion_tokens).sum();
-        let total_tokens = (prompt + completion).max(1) as f64;
-        let prompt_pct = prompt as f64 / total_tokens * 100.0;
+        let (prompt_frac, completion_frac) = split_fractions(prompt, completion);
         let split = div()
             .flex()
             .flex_col()
@@ -392,16 +513,19 @@ impl EmberView {
                     .h(px(8.0))
                     .rounded_full()
                     .overflow_hidden()
+                    .bg(rgb(0x2a2a35))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .h(px(8.0))
-                            .w(px((428.0 * prompt_pct / 100.0) as f32))
+                            .w(relative(prompt_frac))
                             .bg(rgb(PROMPT_COLOR)),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .h(px(8.0))
-                            .w(px((428.0 * (100.0 - prompt_pct) / 100.0) as f32))
+                            .w(relative(completion_frac))
                             .bg(rgb(COMPLETION_COLOR)),
                     ),
             )
@@ -411,11 +535,34 @@ impl EmberView {
                     .gap_3()
                     .text_sm()
                     .text_color(rgb(0x9a9aad))
-                    .child(format!(
-                        "Entrée {} · sortie {}",
-                        fmt_tokens(prompt),
-                        fmt_tokens(completion)
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(rgb(PROMPT_COLOR)),
+                            )
+                            .child(format!("Entrée {}", fmt_tokens(prompt))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(rgb(COMPLETION_COLOR)),
+                            )
+                            .child(format!("sortie {}", fmt_tokens(completion))),
+                    )
                     .child(format!("{} tokens", fmt_tokens(prompt + completion))),
             );
         // Barres de dépenses par modèle sur la période, triées par montant.
@@ -440,36 +587,29 @@ impl EmberView {
             .flex_col()
             .gap_3()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_lg().child("Aujourd’hui"))
+                Self::card()
+                    .child(Self::section_title("Aujourd'hui"))
                     .child(rows)
                     .child(split),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_lg().child("Coût de la période par modèle"))
+                Self::card()
+                    .child(Self::section_title("Coût de la période par modèle"))
                     .child(bars)
                     .child(div().text_color(rgb(0x9a9aad)).text_sm().child(
                         "Les modèles sans prix dans LiteLLM apparaissent à $0 et sont masqués.",
                     )),
             )
-            .child(
-                div().child(
-                    Button::new("refresh-usage")
-                        .label(if refreshing {
-                            "Actualisation…"
-                        } else {
-                            "Rafraîchir"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
-                ),
-            )
+            .child(self.dark_button(
+                "refresh-usage",
+                if refreshing {
+                    "Actualisation…"
+                } else {
+                    "Rafraîchir"
+                },
+                cx,
+                |this, cx| this.refresh_now(cx),
+            ))
             .into_any_element()
     }
 
@@ -598,22 +738,24 @@ impl EmberView {
                             .bg(rgb(crate::history::UNKNOWN_COLOR)),
                     )
                     .child("Inconnu");
-                content = content
-                    .child(div().text_lg().child("Dépenses sur 30 jours"))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x9a9aad))
-                            .child("Jours UTC · cliquez sur une case pour le détail."),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(format!("≈ ${:.2} · {} jours", total, days.len())),
-                    )
-                    .child(grid)
-                    .child(legend)
-                    .child(div().text_sm().child(detail));
+                content = content.child(
+                    Self::card()
+                        .child(Self::section_title("Dépenses sur 30 jours"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0x9a9aad))
+                                .child("Jours UTC · cliquez sur une case pour le détail."),
+                        )
+                        .child(div().text_sm().child(format!(
+                            "≈ ${:.2} · {} jours",
+                            total,
+                            days.len()
+                        )))
+                        .child(grid)
+                        .child(legend)
+                        .child(div().text_sm().child(detail)),
+                );
             }
         }
         if let Some(week) = week {
@@ -633,7 +775,7 @@ impl EmberView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_lg().child("Projection de fin de période"))
+                            .child(Self::section_title("Projection de fin de période"))
                             .child(
                                 div()
                                     .text_2xl()
@@ -649,7 +791,7 @@ impl EmberView {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_lg().child("Projection de fin de période"))
+                        .child(Self::section_title("Projection de fin de période"))
                         .child(div().text_sm().text_color(rgb(0x9a9aad)).child(
                             "Pas assez de recul pour projeter (moins de 6 h dans la période).",
                         )),
@@ -668,7 +810,7 @@ impl EmberView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_lg().child("Aujourd’hui vs hier"))
+                .child(Self::section_title("Aujourd’hui vs hier"))
                 .child(
                     div()
                         .flex()
@@ -751,14 +893,14 @@ impl EmberView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_lg().child("Évolution sur la période"))
+                .child(Self::section_title("Évolution sur la période"))
                 .child(cols)
                 .child(labels);
             content = content
-                .child(div().text_lg().child("Semaine (période en cours)"))
-                .child(projection)
-                .child(compare)
-                .child(columns);
+                .child(Self::section_title("Semaine (période en cours)"))
+                .child(Self::card().child(projection))
+                .child(Self::card().child(compare))
+                .child(Self::card().child(columns));
         }
         if let Some(error) = week_error {
             content = content.child(div().text_color(rgb(0xff6b6b)).child(error));
@@ -788,7 +930,8 @@ impl EmberView {
                 content = content.child(div().child("Chargement de l’activité…"));
             }
             Some(activity) => {
-                content = content
+                let mut stats_rows = div().flex().flex_col().gap_1();
+                stats_rows = stats_rows
                     .child(Self::row("Requêtes", activity.requests.to_string()))
                     .child(Self::row("Erreurs", activity.errors.to_string()))
                     .child(Self::row(
@@ -800,23 +943,30 @@ impl EmberView {
                         format!("{:.0}", activity.avg_tokens),
                     ));
                 if let Some(rate) = activity.cache_rate {
-                    content = content.child(Self::row(
+                    stats_rows = stats_rows.child(Self::row(
                         "Taux de cache (réponses)",
                         format!("{:.0} %", rate * 100.0),
                     ));
                 }
                 if let Some(cache) = activity.prompt_cache.rate() {
-                    content = content.child(Self::row(
+                    stats_rows = stats_rows.child(Self::row(
                         "Cache de prompts réutilisé",
                         format!("{:.0} %", cache * 100.0),
                     ));
                 }
                 if let Some(p50) = activity.latency_p50_ms {
-                    content = content.child(Self::row("Latence p50", format!("{:.0} ms", p50)));
+                    stats_rows =
+                        stats_rows.child(Self::row("Latence p50", format!("{:.0} ms", p50)));
                 }
                 if let Some(p95) = activity.latency_p95_ms {
-                    content = content.child(Self::row("Latence p95", format!("{:.0} ms", p95)));
+                    stats_rows =
+                        stats_rows.child(Self::row("Latence p95", format!("{:.0} ms", p95)));
                 }
+                content = content.child(
+                    Self::card()
+                        .child(Self::section_title("Synthèse"))
+                        .child(stats_rows),
+                );
                 let mut rows = div().flex().flex_col().gap_1();
                 for model in &activity.per_model {
                     rows = rows.child(Self::row(
@@ -824,9 +974,11 @@ impl EmberView {
                         format!("${:.2}", model.spend),
                     ));
                 }
-                content = content
-                    .child(div().text_lg().child("Par modèle"))
-                    .child(rows);
+                content = content.child(
+                    Self::card()
+                        .child(Self::section_title("Par modèle"))
+                        .child(rows),
+                );
                 let mut hourly = div().flex().flex_col().gap_1();
                 for (hour, bucket) in activity.hourly.iter().enumerate() {
                     if bucket.requests > 0 {
@@ -836,9 +988,11 @@ impl EmberView {
                         ));
                     }
                 }
-                content = content
-                    .child(div().text_lg().child("Activité horaire"))
-                    .child(hourly);
+                content = content.child(
+                    Self::card()
+                        .child(Self::section_title("Activité horaire"))
+                        .child(hourly),
+                );
             }
         }
         content.into_any_element()
@@ -852,21 +1006,41 @@ impl EmberView {
             .lock()
             .expect("message empoisonné")
             .clone();
+        // Chaque libellé est groupé avec son champ : le libellé ne flotte
+        // plus entre deux champs.
+        let field = |label: &str, input: Input| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().child(label.to_string()))
+                .child(input)
+        };
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_lg().child("Paramètres"))
-            .child(div().child("Endpoint LiteLLM"))
-            .child(Input::new(&self.base_url_input))
-            .child(div().child("Clé API (vide = conserver la clé actuelle)"))
-            .child(Input::new(&self.api_key_input))
-            .child(div().child("Intervalle de rafraîchissement (secondes, 5–3600)"))
-            .child(Input::new(&self.refresh_input))
-            .child(div().child("Seuil de notification « information » (%)"))
-            .child(Input::new(&self.notify_info_input))
-            .child(div().child("Seuil de notification « critique » (%)"))
-            .child(Input::new(&self.notify_critical_input))
+            .child(Self::section_title("Paramètres"))
+            .child(
+                Self::card()
+                    .child(field("Endpoint LiteLLM", Input::new(&self.base_url_input)))
+                    .child(field(
+                        "Clé API (vide = conserver la clé actuelle)",
+                        Input::new(&self.api_key_input),
+                    ))
+                    .child(field(
+                        "Intervalle de rafraîchissement (secondes, 5–3600)",
+                        Input::new(&self.refresh_input),
+                    ))
+                    .child(field(
+                        "Seuil de notification « information » (%)",
+                        Input::new(&self.notify_info_input),
+                    ))
+                    .child(field(
+                        "Seuil de notification « critique » (%)",
+                        Input::new(&self.notify_critical_input),
+                    )),
+            )
             .child(
                 div()
                     .text_sm()
@@ -889,16 +1063,12 @@ impl EmberView {
                             .label("Enregistrer")
                             .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
                     )
-                    .child(
-                        Button::new("clear-key")
-                            .label("Supprimer la clé")
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_key(cx))),
-                    )
-                    .child(
-                        Button::new("close-settings")
-                            .label("Retour")
-                            .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Usage, cx))),
-                    ),
+                    .child(self.dark_button("clear-key", "Supprimer la clé", cx, |this, cx| {
+                        this.clear_key(cx)
+                    }))
+                    .child(self.dark_button("close-settings", "Retour", cx, |this, cx| {
+                        this.set_tab(Tab::Usage, cx)
+                    })),
             )
             .child(
                 settings_msg
@@ -927,7 +1097,6 @@ impl Render for EmberView {
         let budget_bar = match (pct, stats.max_budget) {
             (Some(pct), Some(max)) => {
                 let [r, g, b] = budget_color(pct);
-                let width = (428.0 * (pct.clamp(0.0, 100.0) / 100.0)) as f32;
                 div()
                     .flex()
                     .flex_col()
@@ -942,10 +1111,11 @@ impl Render for EmberView {
                             .h(px(8.0))
                             .bg(rgb(0x2a2a35))
                             .rounded_full()
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .h(px(8.0))
-                                    .w(px(width))
+                                    .w(relative((pct.clamp(0.0, 100.0) / 100.0) as f32))
                                     .bg(rgb(((r as u32) << 16) | ((g as u32) << 8) | (b as u32)))
                                     .rounded_full(),
                             ),
@@ -1015,11 +1185,12 @@ impl Render for EmberView {
                             .flex_col()
                             .items_end()
                             .gap_1()
-                            .child(
-                                Button::new("refresh")
-                                    .label(if refreshing { "…" } else { "Rafraîchir" })
-                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
-                            )
+                            .child(self.dark_button(
+                                "refresh",
+                                if refreshing { "…" } else { "Rafraîchir" },
+                                cx,
+                                |this, cx| this.refresh_now(cx),
+                            ))
                             .child(
                                 div().text_sm().text_color(rgb(0x9a9aad)).child(
                                     stats
@@ -1040,19 +1211,36 @@ impl Render for EmberView {
             )
             .child(budget_bar)
             .child(
+                // Contrôle segmenté, comme `.tabs` dans `ui/style.css` :
+                // fond unique, onglet actif en surbrillance, inactifs discrets.
                 div()
                     .flex()
-                    .gap_2()
+                    .gap(px(2.0))
+                    .w_full()
+                    .p(px(3.0))
+                    .rounded(px(11.0))
+                    .bg(rgba(0xffffff12))
+                    .border_1()
+                    .border_color(rgba(0xffffff1a))
                     .child(self.tab_button(Tab::Usage, "Consommation", cx))
                     .child(self.tab_button(Tab::History, "Historique", cx))
                     .child(self.tab_button(Tab::Activity, "Activité", cx))
                     .child(self.tab_button(Tab::Settings, "Paramètres", cx)),
             )
-            .child(match tab {
-                Tab::Usage => self.render_usage(cx),
-                Tab::History => self.render_history(cx),
-                Tab::Activity => self.render_activity(),
-                Tab::Settings => self.render_settings(cx),
-            })
+            .child(
+                // Le contenu défile : les cartes ajoutent de la hauteur, le
+                // bas d'un onglet ne doit plus être coupé (comme `.scroller`
+                // dans `ui/style.css`).
+                div()
+                    .id("tab-content")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(match tab {
+                        Tab::Usage => self.render_usage(cx),
+                        Tab::History => self.render_history(cx),
+                        Tab::Activity => self.render_activity(),
+                        Tab::Settings => self.render_settings(cx),
+                    }),
+            )
     }
 }
