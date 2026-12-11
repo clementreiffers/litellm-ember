@@ -16,7 +16,7 @@ thiserror = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
-tray-icon = "0.21"
+tray-icon = "0.25"
 
 [dev-dependencies]
 httpmock = "0.7"

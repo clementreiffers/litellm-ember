@@ -58,17 +58,35 @@ impl Tray {
         menu.append(&MenuItem::with_id("quit", "Quitter", true, None))
             .map_err(|e| e.to_string())?;
         let icon = Icon::from_rgba(icon_rgba(), 32, 32).map_err(|e| e.to_string())?;
-        // Le menu ne s'affiche qu'au clic DROIT : `tray-icon` l'affiche au
-        // clic gauche par défaut (`menu_on_left_click: true`, `TrayIconAttributes`
-        // dans `tray-icon` 0.21, `src/lib.rs`). Sur macOS, le clic gauche
-        // déclenche alors `NSStatusItem.button.performClick` qui ouvre le
-        // menu de façon modale (`on_tray_click`, `src/platform_impl/macos/
-        // mod.rs`) : le `TrayIconEvent::Click` gauche (bouton relevé) que
-        // `poll()` attend pour basculer le panneau n'arrive jamais, et le
-        // panneau ne s'ouvre donc jamais. L'app Tauri d'origine mettait
-        // déjà `show_menu_on_left_click(false)` (`src-tauri/src/tray.rs`) :
-        // on reprend ce réglage, clic gauche = événement Toggle, clic
-        // droit = menu.
+        // Le menu ne s'affiche qu'au clic DROIT — mais le réglage
+        // `with_menu_on_left_click(false)` SEUL ne suffisait pas, et c'est
+        // la vraie cause du bug vu sur Mac le 11 déc. 2026 (clic gauche =
+        // menu Rafraîchir / Quitter, panneau jamais ouvert, malgré le
+        // réglage, sur la version avec tray-icon 0.21) :
+        //
+        // tray-icon 0.21 attachait le menu EN PERMANENCE au `NSStatusItem`
+        // (`ns_status_item.setMenu(...)` dans `TrayIcon::create()`,
+        // `src/platform_impl/macos/mod.rs`). Or, quand un `NSStatusItem`
+        // a un menu, AppKit l'affiche nativement au clic gauche sur le
+        // bouton de la barre des menus : le clic n'atteint même pas le
+        // `TrayTarget` de tray-icon, donc le test de `menu_on_left_click`
+        // dans `on_tray_click` (qui, lui, n'appelle pas `performClick`
+        // quand le réglage est à false) n'a jamais l'occasion de jouer.
+        //
+        // tray-icon 0.25 (la version que Tauri utilise, et celle qu'on
+        // utilise ici depuis ce correctif) a corrigé exactement ça : le
+        // menu n'est plus attaché à la création ni dans `set_menu` ; dans
+        // `on_tray_click`, il n'est attaché que transitoirement autour de
+        // `performClick` (`setMenu(menu); performClick; setMenu(None)`),
+        // et seulement pour le bouton demandé (`menu_on_right_click` par
+        // défaut, `menu_on_left_click` si activé). Avec
+        // `with_menu_on_left_click(false)`, le clic gauche produit donc
+        // bien un `TrayIconEvent::Click` (bouton relevé) que `poll()`
+        // transforme en bascule du panneau, et le clic droit affiche le
+        // menu. L'app Tauri d'origine mettait déjà
+        // `show_menu_on_left_click(false)` (`src-tauri/src/tray.rs`) :
+        // c'est le même réglage, mais il ne marche qu'avec un tray-icon
+        // qui n'attache pas le menu en permanence.
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
@@ -78,6 +96,7 @@ impl Tray {
             .with_icon_as_template(true)
             .build()
             .map_err(|e| e.to_string())?;
+        eprintln!("Ember [tray] : icône créée (tray-icon 0.25, menu au clic droit seulement)");
         Ok(Self { icon: tray_icon })
     }
 
@@ -87,10 +106,48 @@ impl Tray {
     }
 
     /// Vide les files d'événements du tray et du menu (non bloquant).
+    ///
+    /// Chaque événement reçu est journalisé (stderr, préfixe
+    /// `Ember [tray]`) : c'est le diagnostic du clic — si le menu
+    /// s'ouvre au clic gauche sans qu'aucune ligne `clic` n'apparaisse
+    /// ici, l'événement n'arrive jamais jusqu'à l'app (menu affiché
+    /// nativement par AppKit ou ancienne instance qui détient l'icône).
+    /// Les événements `Move` ne sont pas journalisés : la zone de suivi
+    /// est `ActiveAlways` + `MouseMoved`, ils inonderaient le terminal.
     pub fn poll(&self) -> Vec<TrayAction> {
         use tray_icon::{menu::MenuEvent, MouseButton, MouseButtonState, TrayIconEvent};
         let mut actions = Vec::new();
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            match &event {
+                TrayIconEvent::Click {
+                    button,
+                    button_state,
+                    rect,
+                    ..
+                } => {
+                    eprintln!(
+                        "Ember [tray] : clic {:?} {:?} (rect x={:.0} y={:.0} larg={:.0} haut={:.0})",
+                        button,
+                        button_state,
+                        rect.position.x,
+                        rect.position.y,
+                        rect.size.width,
+                        rect.size.height,
+                    );
+                }
+                TrayIconEvent::Enter { .. } => {
+                    eprintln!("Ember [tray] : souris entrée sur l'icône");
+                }
+                TrayIconEvent::Leave { .. } => {
+                    eprintln!("Ember [tray] : souris sortie de l'icône");
+                }
+                TrayIconEvent::Move { .. } => {
+                    // Volontairement silencieux (voir doc ci-dessus).
+                }
+                TrayIconEvent::DoubleClick { button, .. } => {
+                    eprintln!("Ember [tray] : double-clic {:?}", button);
+                }
+            }
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -107,6 +164,7 @@ impl Tray {
             }
         }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
+            eprintln!("Ember [tray] : action menu « {} »", event.id.as_ref());
             match event.id.as_ref() {
                 "refresh" => actions.push(TrayAction::Refresh),
                 "quit" => actions.push(TrayAction::Quit),

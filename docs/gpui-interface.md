@@ -67,7 +67,7 @@ le panneau s'ouvre comme une fenêtre normale et le tray est désactivé
 
 gpui-kit ne fournit **pas** de tray système. Son composant `Menubar` est une
 barre de menus *dans* la fenêtre, pas la barre macOS. Le tray système est
-donc assuré par le crate `tray-icon` (0.21) — celui que Tauri utilise en
+donc assuré par le crate `tray-icon` (0.25) — celui que Tauri utilise en
 interne, basé sur `NSStatusItem` sur macOS — uniquement pour l'icône et le
 menu contextuel. Toute l'interface du panneau est en GPUI / gpui-kit
 (`gpui-kit = "0.12"`, une seule dépendance qui ré-exporte GPUI,
@@ -77,7 +77,7 @@ gpui-base et gpui-component).
 
 Le tray doit être créé **après** le démarrage de GPUI, dans le closure de
 `application().run()` — jamais avant. Sur macOS, `Tray::new()` touche à
-`NSStatusBar` (`tray-icon` 0.21, `src/platform_impl/macos/mod.rs:55`,
+`NSStatusBar` (`tray-icon` 0.25, `src/platform_impl/macos/mod.rs`,
 `NSStatusBar::systemStatusBar().statusItemWithLength(...)`), ce qui force
 la création du singleton `NSApplication` ordinaire. GPUI exige ensuite sa
 propre sous-classe `GPUIApplication` : dans `MacPlatform::run`
@@ -102,20 +102,82 @@ macro fait déborder la pile de rustc dans ce binaire.
 ### Clic gauche = panneau, clic droit = menu (pas l'inverse)
 
 `tray-icon` affiche le menu au clic gauche par défaut
-(`menu_on_left_click: true`, `TrayIconAttributes`, `tray-icon` 0.21,
-`src/lib.rs`). Sur macOS, le clic gauche déclenche alors
-`NSStatusItem.button.performClick` qui ouvre le menu de façon modale
-(`on_tray_click`, `src/platform_impl/macos/mod.rs`) : l'événement
-`TrayIconEvent::Click` gauche (bouton relevé) que le cycle menubar attend
-pour basculer le panneau n'arrive jamais, donc le panneau ne s'ouvre pas
-— seul le menu Rafraîchir / Quitter apparaît. L'app Tauri d'origine
-mettait déjà `show_menu_on_left_click(false)` (`src-tauri/src/tray.rs`) ;
-la version GPUI reprend ce réglage via
-`TrayIconBuilder::with_menu_on_left_click(false)` dans `tray.rs` :
-clic gauche = bascule du panneau, clic droit = menu. Ce n'est pas
-reproductible sous Linux (le menu ne s'y affiche pas au clic gauche de
-la même façon) : l'ordre des clics est garanti par ce réglage et
-documenté ici et dans `tray.rs`.
+(`menu_on_left_click: true`, `TrayIconAttributes`, `tray-icon` 0.25,
+`src/lib.rs`). L'app Tauri d'origine mettait déjà
+`show_menu_on_left_click(false)` (`src-tauri/src/tray.rs`) ; la version
+GPUI reprend ce réglage via
+`TrayIconBuilder::with_menu_on_left_click(false)` dans `tray.rs`.
+
+**Mais ce réglage seul ne suffisait pas** — c'est la vraie cause du bug
+vu sur Mac le 11 déc. 2026 (clic gauche = menu Rafraîchir / Quitter,
+panneau jamais ouvert, malgré le réglage, avec tray-icon 0.21) :
+tray-icon 0.21 attachait le menu **en permanence** au `NSStatusItem`
+(`ns_status_item.setMenu(...)` dans `TrayIcon::create()`,
+`src/platform_impl/macos/mod.rs`). Or, quand un `NSStatusItem` a un
+menu, AppKit l'affiche nativement au clic gauche sur le bouton de la
+barre des menus : le clic n'atteint même pas le `TrayTarget` de
+tray-icon, donc le test de `menu_on_left_click` dans `on_tray_click`
+(qui, lui, n'appelle pas `performClick` quand le réglage est à false)
+n'a jamais l'occasion de jouer.
+
+tray-icon **0.25** (la version que Tauri utilise — l'app Tauri de ce
+dépôt la tire déjà via Tauri 2 — et celle que la version GPUI utilise
+depuis ce correctif) a corrigé exactement ça : le menu n'est plus
+attaché à la création ni dans `set_menu` ; dans `on_tray_click`, il
+n'est attaché que transitoirement autour de `performClick`
+(`setMenu(menu); performClick; setMenu(None)`), et seulement pour le
+bouton demandé (`menu_on_right_click` par défaut, `menu_on_left_click`
+si activé). Avec `with_menu_on_left_click(false)` : clic gauche =
+`TrayIconEvent::Click` (bouton relevé) → bascule du panneau, clic
+droit = menu. Ce n'est pas reproductible sous Linux (le menu ne s'y
+affiche pas au clic gauche de la même façon) : le comportement repose
+sur ce correctif amont et sur le réglage, documentés ici et dans
+`tray.rs`.
+
+### Diagnostiquer le clic (logs `Ember [tray]` / `Ember [panneau]`)
+
+Si le menu s'ouvre encore au clic gauche malgré la version avec
+tray-icon 0.25, c'est presque sûrement une **ancienne instance** qui
+détient l'icône cliquée (deux `ember-gpui` lancés, deux icônes
+identiques `$0.00` dans la barre des menus, dont une sans le
+correctif). Vérifier avant tout :
+
+```sh
+pgrep -af ember-gpui
+# doit n'afficher QU'UNE SEULE ligne (la version en cours de test).
+# S'il y en a deux, tuer toutes les instances puis relancer une seule :
+pkill -f ember-gpui
+git checkout gpui/gpui-kit-menubar
+git pull          # doit contenir le commit du bump tray-icon 0.25
+cargo run -p ember-gpui
+```
+
+L'app journalise sur stderr (terminal de lancement) :
+
+- `Ember (gpui) : démarrage — pid …, tray créé (tray-icon 0.25)` :
+  une ligne par instance lancée — le pid permet de distinguer les
+  instances et de vérifier que celle qu'on teste est bien la nouvelle.
+- `Ember [tray] : clic Left Up (rect …)` : l'événement de clic gauche
+  est bien arrivé jusqu'à l'app.
+- `Ember [panneau] : bascule demandée par clic gauche` puis
+  `Ember [panneau] : ouvert (x=… y=… …)` : le panneau s'ouvre.
+- `Ember [tray] : action menu « refresh »` / `« quit »` : un item du
+  menu a été choisi (clic droit).
+
+Interprétation :
+
+- **Clic gauche → menu, et aucune ligne `[tray]`** : l'événement
+  n'arrive pas jusqu'à l'app — c'est l'icône d'une ancienne instance
+  (vérifier `pgrep -af ember-gpui`) ou le menu est affiché nativement
+  par AppKit. Copier la sortie de `pgrep` et les lignes de démarrage.
+- **Clic gauche → lignes `[tray] : clic Left Up` mais pas de
+  `bascule demandée`** : le cycle menubar (`tick()` toutes les 100 ms
+  dans `main.rs`) ne traite pas l'événement — copier les lignes `[tray]`.
+- **Bascule demandée + `ouvert`, mais le panneau n'apparaît pas** :
+  problème de placement ou de focus — copier la ligne `ouvert` avec
+  ses coordonnées, et dire sur quel écran / facteur Retina.
+- **Bascule ignorée (anti-réouverture 300 ms)** : le panneau venait
+  d'être masqué par perte de focus ; re-cliquer après une seconde.
 
 ### Placement du panneau : première ouverture sur Retina
 

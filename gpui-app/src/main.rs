@@ -67,6 +67,13 @@ impl PanelManager {
             view
         }) {
             Ok((handle, _)) => {
+                eprintln!(
+                    "Ember [panneau] : ouvert (x={:.0} y={:.0} larg={:.0} haut={:.0})",
+                    bounds.origin.x.as_f32(),
+                    bounds.origin.y.as_f32(),
+                    bounds.size.width.as_f32(),
+                    bounds.size.height.as_f32(),
+                );
                 *self.window.lock().expect("fenêtre empoisonnée") = Some(handle);
                 *self.view.lock().expect("vue empoisonnée") =
                     view_cell.lock().expect("vue empoisonnée").clone();
@@ -82,6 +89,7 @@ impl PanelManager {
         let Some(handle) = self.window.lock().expect("fenêtre empoisonnée").take() else {
             return;
         };
+        eprintln!("Ember [panneau] : fermé");
         *self.view.lock().expect("vue empoisonnée") = None;
         self.panel.lock().expect("panel empoisonné").invalidate();
         *self.shown_at.lock().expect("shown_at empoisonné") = None;
@@ -138,13 +146,18 @@ impl PanelManager {
         if let Some(tray) = &self.tray {
             for action in tray.poll() {
                 match action {
-                    TrayAction::Quit => cx.quit(),
+                    TrayAction::Quit => {
+                        eprintln!("Ember [panneau] : action Quitter");
+                        cx.quit();
+                    }
                     TrayAction::Refresh => {
+                        eprintln!("Ember [panneau] : action Rafraîchir");
                         if let Some(view) = self.view.lock().expect("vue empoisonnée").clone() {
                             view.update(cx, |view, cx| view.refresh_now(cx));
                         }
                     }
                     TrayAction::Toggle(rect) => {
+                        eprintln!("Ember [panneau] : bascule demandée par clic gauche");
                         if self.is_open() {
                             self.close_panel(cx);
                         } else {
@@ -155,6 +168,11 @@ impl PanelManager {
                                 .expect("panel empoisonné")
                                 .blur_hidden
                                 .is_some_and(|(_, at)| at.elapsed() < panel::REOPEN_DELAY);
+                            if ignore {
+                                eprintln!(
+                                    "Ember [panneau] : bascule ignorée (anti-réouverture 300 ms)"
+                                );
+                            }
                             if !ignore {
                                 let bounds = self.bounds_under_tray(cx, rect);
                                 let anchor = panel::Anchor {
@@ -288,6 +306,20 @@ fn main() {
                 None
             }
         };
+        // Journal de diagnostic (voir `docs/gpui-interface.md`,
+        // « Diagnostiquer le clic ») : le pid distingue les instances
+        // quand plusieurs `ember-gpui` tournent en même temps — deux
+        // icônes identiques dans la barre des menus, dont une ancienne
+        // qui ouvre encore le menu au clic gauche.
+        eprintln!(
+            "Ember (gpui) : démarrage — pid {}, tray {}",
+            std::process::id(),
+            if tray.is_some() {
+                "créé (tray-icon 0.25)"
+            } else {
+                "absent"
+            },
+        );
 
         let manager = Arc::new(PanelManager {
             shared: shared.clone(),
