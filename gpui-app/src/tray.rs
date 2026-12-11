@@ -147,6 +147,11 @@ impl Tray {
                 TrayIconEvent::DoubleClick { button, .. } => {
                     eprintln!("Ember [tray] : double-clic {:?}", button);
                 }
+                // `TrayIconEvent` est `#[non_exhaustive]` depuis tray-icon
+                // 0.25 : le compilateur exige ce bras joker, même si toutes
+                // les variantes connues sont couvertes ci-dessus. Les
+                // futures variantes de tray-icon seront ignorées ici.
+                &_ => {}
             }
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
