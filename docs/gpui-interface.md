@@ -176,6 +176,12 @@ Interprétation :
 - **Bascule demandée + `ouvert`, mais le panneau n'apparaît pas** :
   problème de placement ou de focus — copier la ligne `ouvert` avec
   ses coordonnées, et dire sur quel écran / facteur Retina.
+- **Panneau qui se referme tout seul** : copier la ligne
+  `Ember [panneau] : fermé (…)`. `fermé (perte de focus)` est précédée
+  de `perte de focus détectée (fenêtre clé : …)` : `Some(false)` = le
+  panneau a réellement perdu le focus (clic ailleurs, autre app) ;
+  `Some(true)` ne devrait jamais apparaître sur cette ligne ;
+  `None` = état de focus inconnu au moment de la décision.
 - **Bascule ignorée (anti-réouverture 300 ms)** : le panneau venait
   d'être masqué par perte de focus ; re-cliquer après une seconde.
 

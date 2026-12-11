@@ -103,6 +103,27 @@ pub fn choose_screen(
         .copied()
 }
 
+/// Décide si le panneau doit se fermer pour perte de focus.
+///
+/// `panel_active` est l'état « fenêtre clé » du panneau lui-même
+/// (`Window::is_window_active`) : `Some(true)` tant que le panneau est
+/// la fenêtre clé, `Some(false)` quand il a perdu le focus (clic ailleurs,
+/// autre app au premier plan), `None` quand l'état est inconnu (fenêtre
+/// fermée ou empruntée) — on ne ferme pas dans ce cas, l'état sera
+/// réévalué au cycle suivant.
+///
+/// La grâce `GRACE` protège l'ouverture : entre l'ouverture et le moment
+/// où la fenêtre devient clé, on ne ferme pas.
+///
+/// NE PAS décider à partir de `App::active_window()` : sur macOS il
+/// renvoie la `mainWindow` de l'app filtrée sur la classe `GPUIWindow` —
+/// un panneau `PopUp` (`GPUIPanel`, `NonactivatingPanel`) n'est jamais la
+/// `mainWindow`, donc `active_window()` vaut toujours `None` pour lui et
+/// le panneau se fermait 600 ms après chaque ouverture.
+pub fn should_close_on_blur(panel_active: Option<bool>, shown_elapsed: Duration) -> bool {
+    panel_active == Some(false) && shown_elapsed >= GRACE
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct PanelState {
     pub generation: u64,
@@ -272,6 +293,24 @@ mod tests {
             state.action(1, false, true, now + REOPEN_DELAY),
             Action::Show
         );
+    }
+
+    #[test]
+    fn should_close_on_blur_needs_a_real_loss_of_focus_after_the_grace_period() {
+        // Panneau clé : jamais fermé, même après la grâce.
+        assert!(!should_close_on_blur(Some(true), GRACE));
+        assert!(!should_close_on_blur(Some(true), GRACE * 10));
+        // Perte de focus réelle, après la grâce : fermé.
+        assert!(should_close_on_blur(Some(false), GRACE));
+        assert!(should_close_on_blur(Some(false), GRACE * 10));
+        // Perte de focus pendant la grâce (ouverture en cours) : pas fermé.
+        assert!(!should_close_on_blur(
+            Some(false),
+            GRACE - Duration::from_millis(1)
+        ));
+        assert!(!should_close_on_blur(Some(false), Duration::ZERO));
+        // État inconnu (fenêtre empruntée) : pas fermé, réévalué au cycle suivant.
+        assert!(!should_close_on_blur(None, GRACE * 10));
     }
 
     #[test]

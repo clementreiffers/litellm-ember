@@ -85,11 +85,11 @@ impl PanelManager {
         }
     }
 
-    fn close_panel(&self, cx: &mut App) {
+    fn close_panel(&self, cx: &mut App, reason: &str) {
         let Some(handle) = self.window.lock().expect("fenêtre empoisonnée").take() else {
             return;
         };
-        eprintln!("Ember [panneau] : fermé");
+        eprintln!("Ember [panneau] : fermé ({reason})");
         *self.view.lock().expect("vue empoisonnée") = None;
         self.panel.lock().expect("panel empoisonné").invalidate();
         *self.shown_at.lock().expect("shown_at empoisonné") = None;
@@ -159,7 +159,7 @@ impl PanelManager {
                     TrayAction::Toggle(rect) => {
                         eprintln!("Ember [panneau] : bascule demandée par clic gauche");
                         if self.is_open() {
-                            self.close_panel(cx);
+                            self.close_panel(cx, "bascule par clic gauche");
                         } else {
                             // Anti-réouverture 300 ms après un masquage par perte de focus.
                             let ignore = self
@@ -192,22 +192,45 @@ impl PanelManager {
         }
 
         // --- Perte de focus : masque le panneau après le délai de grâce. ---
+        // Signal utilisé : l'état « fenêtre clé » du panneau LUI-MÊME
+        // (`Window::is_window_active`, nourri par `windowDidBecomeKey` /
+        // `windowDidResignKey` côté macOS). Le panneau devient clé dès
+        // l'ouverture (GPUI appelle `makeKeyAndOrderFront:`, la classe
+        // `GPUIPanel` accepte `canBecomeKeyWindow`, et le masque
+        // `NonactivatingPanel` lui permet de devenir clé sans activer
+        // l'app) ; il cesse de l'être quand l'utilisateur clique ailleurs
+        // ou passe à une autre app — c'est là qu'on le masque.
+        //
+        // NE PAS utiliser `cx.active_window()` ici : sur macOS il renvoie
+        // la `mainWindow` de l'app filtrée sur la classe `GPUIWindow`
+        // (`MacWindow::active_window`, gpui-pre-macos `window.rs`) — un
+        // panneau `PopUp` (`GPUIPanel`) n'est jamais la `mainWindow`, donc
+        // `active_window()` valait toujours `None` pour lui et le panneau
+        // se fermait 600 ms (`GRACE`) après chaque ouverture.
         if self.is_open() {
-            let active = cx.active_window();
-            let ours = self.window.lock().expect("fenêtre empoisonnée");
-            let focused = active.is_some_and(|a| {
-                ours.as_ref()
-                    .is_some_and(|o| a.window_id() == o.window_id())
-            });
-            drop(ours);
-            if !focused {
-                let shown_at = *self.shown_at.lock().expect("shown_at empoisonné");
-                if shown_at.is_some_and(|at| at.elapsed() >= panel::GRACE) {
+            let active = {
+                let window = self.window.lock().expect("fenêtre empoisonnée");
+                window.and_then(|handle| {
+                    handle
+                        .update(cx, |_, window, _| window.is_window_active())
+                        .ok()
+                })
+            };
+            let shown_elapsed = self
+                .shown_at
+                .lock()
+                .expect("shown_at empoisonné")
+                .map(|at| at.elapsed());
+            if let Some(elapsed) = shown_elapsed {
+                if panel::should_close_on_blur(active, elapsed) {
+                    eprintln!(
+                        "Ember [panneau] : perte de focus détectée (fenêtre clé : {active:?}, ouvert depuis {elapsed:?})"
+                    );
                     let mut panel = self.panel.lock().expect("panel empoisonné");
                     panel.invalidate();
                     panel.blur_hidden = Some((0, Instant::now()));
                     drop(panel);
-                    self.close_panel(cx);
+                    self.close_panel(cx, "perte de focus");
                 }
             }
         }
