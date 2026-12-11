@@ -40,23 +40,46 @@ le panneau s'ouvre comme une fenêtre normale et le tray est désactivé
   tests inclus).
 - **Onglet Consommation** : dépenses du jour par modèle (tokens in/out),
   répartition prompt / completion, barres de dépenses par modèle sur la
-  période, jauge budget (limite, date de reset).
+  période, jauge budget (limite, date de reset). Donut des tokens par
+  modèle (`Donut` de `ui/src/chart.rs`, dessiné au canvas GPUI — GPUI n'a
+  pas de SVG — même géométrie : 120×120, rayon 42, épaisseur 14, écart
+  1,5 px entre segments, rotation −90°, total au centre), gros total $ du
+  jour, barres « Tokens par modèle » et « $ par modèle » du jour
+  (`DailyBreakdown` de `ui/src/daily_view.rs`).
 - **Onglet Historique** : calendrier façon GitHub des 30 derniers jours
   (cases colorées selon la dépense, légende, total, détail du jour cliqué),
   semaine en cours (projection de fin de période, aujourd'hui vs hier,
-  colonnes d'évolution).
+  colonnes d'évolution). Le jour sélectionné affiche aussi son
+  `DailyBreakdown` complet (donut, tokens, $) : pour aujourd'hui les
+  données viennent des stats, pour un jour passé elles sont récupérées
+  avec le même mécanisme (`/spend/logs`, `fetch_day_usage`).
 - **Titre `⚠︎` quand l'app n'est pas configurée** : sans endpoint (ou sans
   client), l'erreur « Renseignez l’endpoint LiteLLM et la clé API dans les
   paramètres. » est posée dès le démarrage (`SharedState::mark_unconfigured`)
   : le titre affiche `⚠︎ LiteLLM` au lieu d'un `$0.00` ambigu, et le panneau
   montre le même message en rouge. Un vrai `$0.00` après un fetch réussi
   s'affiche « Aucune consommation aujourd’hui. » dans l'onglet Consommation.
-- **Onglet Activité** : requêtes, erreurs, cache (réponses et prompts),
-  latences p50/p95, activité horaire, détail par modèle.
-- **Paramètres** : endpoint, clé API, intervalle de rafraîchissement,
-  seuils de notification. La clé API reste dans le Trousseau macOS uniquement
-  (`io.github.clementreiffers.ember` / `litellm-api-key`), jamais exposée ni
-  écrite dans `settings.json`. Poll LiteLLM toutes les 30 s par défaut.
+- **Onglet Activité** comme Tauri (`ActivityTab` de `ui/src/details.rs`) :
+  grille KPI « Aujourd'hui en un coup d'œil » (requêtes, coût moyen / req,
+  tokens moyens / req, taux d'erreur coloré ≥3 % orange / ≥10 % rouge,
+  cache de réponses, latence p50 / p95 + 1er token), carte « Cache de
+  prompts · Aujourd'hui » (totaux, barre de progression, tableau par
+  modèle), tableau « Par modèle » (req, $/req, p50, p95, erreurs en rouge),
+  histogramme compact « Rythme horaire (requêtes) » (24 barres, labels
+  toutes les 6 h), carte « Requête la plus chère » quand elle existe.
+- **Paramètres** comme Tauri (`Settings` de `ui/src/settings.rs`, sans les
+  sections Mises à jour et harnais, non portées) : endpoint, clé API (hint
+  selon la source : Trousseau ou absente), intervalle de rafraîchissement,
+  section « Notifications » (case + seuils Information / Critique),
+  section « Hausse inhabituelle des dépenses » (case + hausse minimum /
+  surcoût minimum), mêmes validations que Tauri (fréquence entière,
+  seuils entiers, `parse_increase_settings`). La clé API reste dans le
+  Trousseau macOS uniquement (`io.github.clementreiffers.ember` /
+  `litellm-api-key`), jamais exposée ni écrite dans `settings.json`.
+  Différence d'adaptation : dans Tauri Paramètres est une modale et
+  « Annuler » la ferme ; en GPUI c'est un onglet, donc « Annuler »
+  réinitialise les champs aux valeurs enregistrées (et revient à
+  Consommation). Poll LiteLLM toutes les 30 s par défaut.
 - **Client LiteLLM réel** : mêmes endpoints que l'app Tauri
   (`/key/info`, `/spend/logs?summarize=true|false`), même périmètre
   (clé administrateur = tout le proxy, sinon hash SHA-256 de la clé en
@@ -204,7 +227,12 @@ conversion est correcte une fois le facteur connu.
   dans cette version. Le code existe dans `src-tauri/src/harness/` et pourra
   être factorisé dans une librairie partagée.
 - **Notifications macOS de budget** (seuils 50 % / 75 %) : les seuils sont
-  enregistrés, mais aucune notification n'est envoyée pour l'instant.
+  enregistrés, mais aucune notification n'est envoyée pour l'instant. Le
+  bouton « Envoyer une notification de test » de l'original est donc omis
+  (il ne pourrait rien envoyer) ; le formulaire l'explique en note.
+- **Survol du rythme horaire** : dans Tauri, survoler une barre du
+  « Rythme horaire » affiche son détail ; en GPUI les barres sont
+  reproduites sans ce survol.
 - **Mises à jour intégrées** (Tauri updater, signature) : non portées ; les
   releases restent à installer manuellement depuis GitHub Releases.
 - **Cache fin des journées** (`daily.rs`) et déduplication inter-cycles du
